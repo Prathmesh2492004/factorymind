@@ -1,4 +1,4 @@
-import { METRICS, type Machine, type Reading, type Status } from "@/lib/api";
+import { METRICS, type Anomaly, type Machine, type Reading, type Status } from "@/lib/api";
 import { StatusBadge, StatusIcon } from "./StatusBadge";
 
 interface Props {
@@ -6,11 +6,13 @@ interface Props {
   reading: Reading | null;
   status: Status;
   hasFault: boolean;
+  anomalies: Anomaly[];
   selected: boolean;
   onSelect: () => void;
 }
 
-export function MachineCard({ machine, reading, status, hasFault, selected, onSelect }: Props) {
+export function MachineCard({ machine, reading, status, hasFault, anomalies, selected, onSelect }: Props) {
+  const worst = anomalies.find((a) => a.severity === "critical") ?? anomalies[0];
   return (
     <button
       onClick={onSelect}
@@ -48,6 +50,18 @@ export function MachineCard({ machine, reading, status, hasFault, selected, onSe
           );
         })}
       </dl>
+
+      {worst && (
+        <div className="mt-3 flex items-start gap-1.5 text-xs text-[var(--text)]">
+          <span className="mt-px">
+            <StatusIcon status={worst.severity} size={12} />
+          </span>
+          <span>
+            {worst.message}
+            {anomalies.length > 1 && <span className="text-[var(--muted)]"> · +{anomalies.length - 1} more</span>}
+          </span>
+        </div>
+      )}
 
       {hasFault && (
         <div className="mt-3 inline-flex items-center gap-1.5 rounded-md border border-dashed border-[var(--border-strong)] px-2 py-0.5 text-[11px] text-[var(--muted)]">

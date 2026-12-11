@@ -5,16 +5,20 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Literal
 
-import asyncpg
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from . import db
+from .anomaly.monitor import Monitor, serialize
 from .config import settings
 from .hub import hub
 from .ingest import Ingestor
+from .knowledge.store import KnowledgeBase
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+for noisy in ("httpx", "huggingface_hub"):
+    logging.getLogger(noisy).setLevel(logging.WARNING)
 log = logging.getLogger("api")
 
 FAULT_TYPES = {
@@ -26,24 +30,24 @@ FAULT_TYPES = {
 }
 
 
-async def _connect_db() -> asyncpg.Pool:
-    for attempt in range(30):
-        try:
-            return await asyncpg.create_pool(settings.database_url, min_size=1, max_size=10)
-        except (OSError, asyncpg.PostgresError) as exc:
-            log.warning("database not ready (%s), retry %d", exc, attempt + 1)
-            await asyncio.sleep(2)
-    raise RuntimeError("could not connect to database")
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    pool = await _connect_db()
+    pool = await db.connect()
     ingestor = Ingestor(pool)
     await ingestor.load_machines()
+    monitor = Monitor(pool, ingestor.machines)
+    ingestor.on_reading = monitor.add
+    kb = KnowledgeBase(pool)
     app.state.pool = pool
     app.state.ingestor = ingestor
-    tasks = [asyncio.create_task(ingestor.run()), asyncio.create_task(ingestor.flush_forever())]
+    app.state.kb = kb
+    app.state.monitor = monitor
+    tasks = [
+        asyncio.create_task(ingestor.run()),
+        asyncio.create_task(ingestor.flush_forever()),
+        asyncio.create_task(monitor.run()),
+        asyncio.create_task(kb.sync_folder_in_background()),
+    ]
     yield
     for t in tasks:
         t.cancel()
@@ -67,8 +71,12 @@ def _ingestor() -> Ingestor:
 @app.get("/api/health")
 async def health():
     ing = _ingestor()
+    mon: Monitor = app.state.monitor
     return {"status": "ok", "mqtt_connected": ing.mqtt_connected,
-            "readings_ingested": ing.readings_ingested, "live_clients": len(hub.clients)}
+            "readings_ingested": ing.readings_ingested, "live_clients": len(hub.clients),
+            "monitor": {"baselines": len(mon.baselines), "expected": len(ing.machines) * 4,
+                        "open_anomalies": len(mon.open)},
+            "knowledge": {"state": app.state.kb.state}}
 
 
 # ---------- machines ----------
@@ -162,6 +170,45 @@ async def clear_fault(machine_id: str):
     )
     await hub.broadcast({"type": "faults_changed"})
     return {"cleared": machine_id}
+
+
+# ---------- anomalies ----------
+@app.get("/api/anomalies")
+async def list_anomalies(
+    status: Literal["open", "all"] = "open",
+    machine_id: str | None = None,
+    limit: int = Query(50, ge=1, le=500),
+):
+    rows = await app.state.pool.fetch(
+        """
+        SELECT * FROM anomalies
+        WHERE ($1 = 'all' OR resolved_at IS NULL) AND ($2::text IS NULL OR machine_id = $2)
+        ORDER BY (resolved_at IS NULL) DESC, started_at DESC
+        LIMIT $3
+        """,
+        status, machine_id, limit,
+    )
+    return [serialize(r) for r in rows]
+
+
+# ---------- knowledge base (RAG retrieval) ----------
+@app.get("/api/knowledge/documents")
+async def list_documents():
+    return await app.state.kb.list_documents()
+
+
+@app.get("/api/knowledge/search")
+async def search_knowledge(
+    q: str = Query(..., min_length=2, max_length=500),
+    machine_type: str | None = None,
+    k: int = Query(5, ge=1, le=20),
+):
+    return await app.state.kb.search(q, machine_type=machine_type, k=k)
+
+
+@app.post("/api/knowledge/reindex")
+async def reindex_knowledge():
+    return await app.state.kb.sync_folder()
 
 
 # ---------- live stream ----------

@@ -44,6 +44,51 @@ export interface ActiveFault {
   started_at: string;
 }
 
+export type AnomalyKind = "limit_breach" | "statistical_shift" | "trend" | "sensor_fault";
+
+export interface Anomaly {
+  id: number;
+  machine_id: string;
+  kind: AnomalyKind;
+  metric: MetricKey;
+  severity: "warning" | "critical";
+  message: string;
+  details: Record<string, unknown> & { history?: { kind: AnomalyKind; severity: string; at: string }[] };
+  started_at: string;
+  last_seen_at: string;
+  resolved_at: string | null;
+}
+
+export const ANOMALY_KIND_LABEL: Record<AnomalyKind, string> = {
+  limit_breach: "Limit breach",
+  statistical_shift: "Unusual level",
+  trend: "Rising trend",
+  sensor_fault: "Sensor fault",
+};
+
+export interface KnowledgeDocument {
+  slug: string;
+  title: string;
+  doc_type: "manual" | "guide" | "incident";
+  machine_type: string | null;
+  chunks: number;
+  updated_at: string;
+}
+
+export interface SearchResult {
+  chunk_id: number;
+  score: number;
+  semantic_rank: number | null;
+  keyword_rank: number | null;
+  similarity: number | null;
+  heading: string;
+  content: string;
+  slug: string;
+  title: string;
+  doc_type: KnowledgeDocument["doc_type"];
+  machine_type: string | null;
+}
+
 export interface Point {
   t: number; // epoch ms
   temperature: number | null;
@@ -89,6 +134,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  health: () =>
+    request<{ status: string; mqtt_connected: boolean; monitor: { baselines: number; expected: number } }>(
+      "/api/health",
+    ),
   machines: () => request<Machine[]>("/api/machines"),
   readings: (id: string, minutes: number) =>
     request<{ points: (Pick<Reading, MetricKey> & { ts: string })[] }>(
@@ -102,4 +151,14 @@ export const api = {
       body: JSON.stringify({ machine_id, fault_type, ramp_seconds }),
     }),
   clearFault: (machine_id: string) => request(`/api/faults/${machine_id}`, { method: "DELETE" }),
+  anomalies: (status: "open" | "all" = "open") => request<Anomaly[]>(`/api/anomalies?status=${status}`),
+  documents: () =>
+    request<{ state: string; error: string | null; documents: KnowledgeDocument[] }>("/api/knowledge/documents"),
+  search: (q: string, machineType: string | null, k = 6) => {
+    const params = new URLSearchParams({ q, k: String(k) });
+    if (machineType) params.set("machine_type", machineType);
+    return request<{ state: string; error?: string | null; results: SearchResult[] }>(
+      `/api/knowledge/search?${params}`,
+    );
+  },
 };

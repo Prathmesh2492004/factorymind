@@ -10,7 +10,8 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import type { MetricKey, Point } from "@/lib/api";
+import { ANOMALY_KIND_LABEL, type Anomaly, type MetricKey, type Point } from "@/lib/api";
+import { StatusIcon } from "./StatusBadge";
 
 interface Props {
   metric: MetricKey;
@@ -21,6 +22,7 @@ interface Props {
   windowMs: number;
   now: number;
   limits: { warn: number; crit: number } | null;
+  anomaly?: Anomaly;
 }
 
 const timeFmt = (t: number) =>
@@ -40,9 +42,11 @@ function yDomain(points: Point[], metric: MetricKey, limits: Props["limits"]): [
   return [Math.max(0, lo - pad), hi + pad];
 }
 
-export function MetricChart({ metric, label, unit, digits, points, windowMs, now, limits }: Props) {
+export function MetricChart({ metric, label, unit, digits, points, windowMs, now, limits, anomaly }: Props) {
   const visible = points.filter((p) => p.t >= now - windowMs);
   const latest = [...visible].reverse().find((p) => p[metric] != null)?.[metric];
+  const anomalyStart = anomaly ? new Date(anomaly.started_at).getTime() : null;
+  const showMarker = anomalyStart != null && anomalyStart >= now - windowMs;
 
   return (
     <figure className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
@@ -54,6 +58,18 @@ export function MetricChart({ metric, label, unit, digits, points, windowMs, now
           {latest == null ? "—" : latest.toFixed(digits)}
         </span>
       </figcaption>
+      <p className="mb-1 flex min-h-5 items-start gap-1.5 text-xs text-[var(--muted)]">
+        {anomaly && (
+          <>
+            <span className="mt-px">
+              <StatusIcon status={anomaly.severity} size={12} />
+            </span>
+            <span>
+              <span className="text-[var(--text)]">{ANOMALY_KIND_LABEL[anomaly.kind]}:</span> {anomaly.message}
+            </span>
+          </>
+        )}
+      </p>
       <div className="h-44">
         <ResponsiveContainer width="100%" height="100%">
           <LineChart data={visible} margin={{ top: 6, right: 44, bottom: 0, left: -8 }}>
@@ -91,6 +107,15 @@ export function MetricChart({ metric, label, unit, digits, points, windowMs, now
                 stroke="var(--status-critical)"
                 strokeDasharray="5 4"
                 label={{ value: "crit", position: "right", fill: "var(--muted)", fontSize: 11 }}
+              />
+            )}
+            {showMarker && (
+              <ReferenceLine
+                x={anomalyStart}
+                stroke="var(--text)"
+                strokeOpacity={0.5}
+                strokeDasharray="2 3"
+                label={{ value: "anomaly", position: "insideTopLeft", fill: "var(--muted)", fontSize: 11 }}
               />
             )}
             <Tooltip

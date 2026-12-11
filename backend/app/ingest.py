@@ -35,6 +35,7 @@ class Ingestor:
         self.client: aiomqtt.Client | None = None
         self.mqtt_connected = False
         self.readings_ingested = 0
+        self.on_reading = None   # callback(machine_id, ts, values), set by the anomaly monitor
 
     async def load_machines(self) -> None:
         rows = await self.pool.fetch("SELECT * FROM machines ORDER BY id")
@@ -92,6 +93,8 @@ class Ingestor:
         self.latest[machine_id] = reading
         self.last_seen[machine_id] = time.monotonic()
         self.buffer.append((ts, machine_id, *(values[m] for m in METRICS)))
+        if self.on_reading is not None:
+            self.on_reading(machine_id, ts, values)
         await hub.broadcast({"type": "reading", "data": reading})
 
     # ---------- DB writer ----------

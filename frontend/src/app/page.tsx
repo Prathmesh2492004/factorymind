@@ -1,6 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { AnomalyFeed } from "@/components/AnomalyFeed";
+import { AppHeader } from "@/components/AppHeader";
 import { FaultPanel } from "@/components/FaultPanel";
 import { MachineCard } from "@/components/MachineCard";
 import { MetricChart } from "@/components/MetricChart";
@@ -12,6 +14,7 @@ import {
   limitsFor,
   toPoint,
   type ActiveFault,
+  type Anomaly,
   type FaultType,
   type Machine,
   type Point,
@@ -40,17 +43,46 @@ export default function Dashboard() {
     api.activeFaults().then(setActiveFaults).catch(() => {});
   }, []);
 
-  const { latest, series, connection } = useLiveStream(refreshFaults);
+  const [anomalies, setAnomalies] = useState<Anomaly[]>([]);
+  const [warmingUp, setWarmingUp] = useState(false);
+
+  const onAnomaly = useCallback((event: string, a: Anomaly) => {
+    setAnomalies((prev) => {
+      const rest = prev.filter((x) => x.id !== a.id);
+      return event === "resolved" ? rest : [...rest, a];
+    });
+  }, []);
+
+  const { latest, series, connection } = useLiveStream({ onFaultsChanged: refreshFaults, onAnomaly });
 
   // Initial load
   useEffect(() => {
-    Promise.all([api.machines(), api.faultTypes(), api.activeFaults()])
-      .then(([m, ft, af]) => {
+    Promise.all([api.machines(), api.faultTypes(), api.activeFaults(), api.anomalies("open")])
+      .then(([m, ft, af, an]) => {
         setMachines(m);
         setFaultTypes(ft);
         setActiveFaults(af);
+        setAnomalies(an);
       })
       .catch((e) => setLoadError(`Cannot reach the backend (${e.message}). Is docker compose running?`));
+  }, []);
+
+  // Is the monitor still learning baselines? Poll until it is ready.
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const check = () =>
+      api
+        .health()
+        .then((h) => {
+          const ready = h.monitor.baselines >= h.monitor.expected;
+          setWarmingUp(!ready);
+          if (!ready) timer = setTimeout(check, 15_000);
+        })
+        .catch(() => {
+          timer = setTimeout(check, 15_000);
+        });
+    check();
+    return () => clearTimeout(timer);
   }, []);
 
   useEffect(() => {
@@ -106,16 +138,7 @@ export default function Dashboard() {
 
   return (
     <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
-      <header className="border-b border-[var(--border)] bg-[var(--surface)]">
-        <div className="mx-auto flex max-w-[1400px] flex-wrap items-center justify-between gap-4 px-6 py-4">
-          <div className="flex items-center gap-3">
-            <div className="grid h-9 w-9 place-items-center rounded-lg bg-[var(--accent)] font-bold text-white">F</div>
-            <div>
-              <h1 className="text-lg font-semibold leading-tight">FactoryMind</h1>
-              <p className="text-xs text-[var(--muted)]">Predictive maintenance · Plant floor overview</p>
-            </div>
-          </div>
-
+      <AppHeader subtitle="Predictive maintenance · Plant floor overview">
           <div className="flex flex-wrap items-center gap-4 text-sm">
             {(["normal", "warning", "critical", "offline"] as Status[]).map((s) => (
               <span key={s} className="inline-flex items-center gap-1.5 text-[var(--muted)]">
@@ -132,8 +155,7 @@ export default function Dashboard() {
               {connection === "live" ? "Live stream" : connection === "connecting" ? "Connecting…" : "Reconnecting…"}
             </span>
           </div>
-        </div>
-      </header>
+      </AppHeader>
 
       <main className="mx-auto grid max-w-[1400px] gap-6 px-6 py-6 lg:grid-cols-[380px_1fr]">
         {loadError && (
@@ -149,6 +171,7 @@ export default function Dashboard() {
               reading={latest[m.id] ?? m.latest}
               status={statusOf(m)}
               hasFault={faultyIds.has(m.id)}
+              anomalies={anomalies.filter((a) => a.machine_id === m.id)}
               selected={selected?.id === m.id}
               onSelect={() => setSelectedId(m.id)}
             />
@@ -157,6 +180,13 @@ export default function Dashboard() {
 
         {selected && (
           <section className="min-w-0 space-y-6">
+            <AnomalyFeed
+              anomalies={anomalies}
+              machines={machines}
+              warmingUp={warmingUp}
+              onSelectMachine={setSelectedId}
+            />
+
             <div className="flex flex-wrap items-end justify-between gap-4">
               <div>
                 <div className="flex items-center gap-3">
@@ -198,6 +228,7 @@ export default function Dashboard() {
                   windowMs={windowMin * 60_000}
                   now={now}
                   limits={limitsFor(selected, m.key)}
+                  anomaly={anomalies.find((a) => a.machine_id === selected.id && a.metric === m.key)}
                 />
               ))}
             </div>

@@ -24,7 +24,7 @@ services:
       - "5432:5432"
     volumes:
       - dbdata:/home/postgres/pgdata
-      - ./infra/db/init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+    # Schema is managed by the backend's migration runner (backend/app/migrations).
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U factorymind -d factorymind"]
       interval: 5s
@@ -38,8 +38,12 @@ services:
       MQTT_HOST: mqtt
       MQTT_PORT: 1883
       CORS_ORIGINS: http://localhost:3000
+      # Local embedding model cache, so it is downloaded once and survives rebuilds.
+      FASTEMBED_CACHE_PATH: /models
     ports:
       - "8000:8000"
+    volumes:
+      - models:/models
     depends_on:
       db:
         condition: service_healthy
@@ -58,3 +62,4 @@ services:
 
 volumes:
   dbdata:
+  models:
