@@ -33,6 +33,19 @@ INTERVAL_S = 5
 RESOLVE_AFTER_S = 20
 MAX_HISTORY = 20
 METRIC_KEYS = ("temperature", "vibration", "current", "rpm")
+# Data around an anomaly is never used to learn "normal". A fault ramps up before it is
+# detected, so the window starts earlier than the anomaly; it also ends a little later.
+EXCLUDE_BEFORE_S, EXCLUDE_AFTER_S = 120, 60
+
+
+def healthy_mask(t: np.ndarray, now: float, anomaly_windows: list[tuple[float, float | None]]) -> np.ndarray:
+    """Which samples may be used for the baseline: inside the baseline window and away from
+    every anomaly (end None = still open). Keeps faulty data out of "normal", including after
+    a restart, because the windows come from the anomalies table."""
+    mask = (t > now - BASELINE_FROM_S) & (t <= now - BASELINE_TO_S)
+    for start, end in anomaly_windows:
+        mask &= ~((t >= start - EXCLUDE_BEFORE_S) & (t <= (end if end is not None else now) + EXCLUDE_AFTER_S))
+    return mask
 
 
 def specs_for(machine: dict) -> list[MetricSpec]:
@@ -61,6 +74,35 @@ class Monitor:
         self.buffers: dict[str, deque] = {mid: deque(maxlen=BUFFER_SECONDS + 60) for mid in machines}
         self.baselines: dict[tuple[str, str], Baseline] = {}
         self.open: dict[tuple[str, str], OpenAnomaly] = {}
+        # machine_id -> {anomaly_id: (start_epoch, end_epoch or None)}: periods excluded from baselines
+        self.anomaly_windows: dict[str, dict[int, tuple[float, float | None]]] = {mid: {} for mid in machines}
+        self.on_event = None   # async callback(event, anomaly_dict), set by the agent service
+
+    async def load_anomaly_windows(self) -> None:
+        rows = await self.pool.fetch(
+            "SELECT id, machine_id, started_at, resolved_at FROM anomalies "
+            "WHERE coalesce(resolved_at, now()) > now() - make_interval(secs => $1)",
+            float(BUFFER_SECONDS + EXCLUDE_AFTER_S),
+        )
+        for r in rows:
+            if r["machine_id"] in self.anomaly_windows:
+                end = r["resolved_at"].timestamp() if r["resolved_at"] else None
+                self.anomaly_windows[r["machine_id"]][r["id"]] = (r["started_at"].timestamp(), end)
+
+    def _prune_windows(self, now: float) -> None:
+        cutoff = now - BASELINE_FROM_S - EXCLUDE_AFTER_S
+        for windows in self.anomaly_windows.values():
+            for aid in [a for a, (_, end) in windows.items() if end is not None and end < cutoff]:
+                del windows[aid]
+
+    async def _emit(self, event: str, row) -> None:
+        data = serialize(row)
+        await hub.broadcast({"type": "anomaly", "event": event, "data": data})
+        if self.on_event is not None and data is not None:
+            try:
+                await self.on_event(event, data)
+            except Exception:
+                log.exception("anomaly callback failed")
 
     # ---------- data in ----------
     def add(self, machine_id: str, ts: datetime, values: dict) -> None:
@@ -85,6 +127,7 @@ class Monitor:
             "UPDATE anomalies SET resolved_at = now(), "
             "details = details || '{\"resolution\": \"monitor restarted\"}'::jsonb WHERE resolved_at IS NULL"
         )
+        await self.load_anomaly_windows()   # recent fault periods stay out of the new baselines
         await self.prefill()
         while True:
             started = time.monotonic()
@@ -96,6 +139,7 @@ class Monitor:
 
     async def evaluate_all(self) -> None:
         now = time.time()
+        self._prune_windows(now)
         for machine_id, machine in self.machines.items():
             buf = self.buffers[machine_id]
             if not buf:
@@ -103,11 +147,12 @@ class Monitor:
             data = np.array(buf, dtype=float)
             t = data[:, 0]
             frozen = any(mid == machine_id for (mid, _) in self.open)
+            mask = healthy_mask(t, now, list(self.anomaly_windows[machine_id].values()))
             for i, spec in enumerate(specs_for(machine), start=1):
                 v = data[:, i]
                 key = (machine_id, spec.key)
                 if not frozen or key not in self.baselines:
-                    mask = (t > now - BASELINE_FROM_S) & (t <= now - BASELINE_TO_S)
+                    # Not enough healthy data yet -> keep the previous baseline (or none): never learn from faults.
                     baseline = compute_baseline(v[mask])
                     if baseline is not None:
                         self.baselines[key] = baseline
@@ -128,8 +173,10 @@ class Monitor:
                     "UPDATE anomalies SET resolved_at = now() WHERE id = $1 RETURNING *", current.id
                 )
                 del self.open[key]
+                start, _ = self.anomaly_windows[machine_id].get(current.id, (current.started_at.timestamp(), None))
+                self.anomaly_windows[machine_id][current.id] = (start, now)
                 log.info("resolved anomaly %s on %s/%s", current.id, machine_id, metric)
-                await hub.broadcast({"type": "anomaly", "event": "resolved", "data": serialize(row)})
+                await self._emit("resolved", row)
             return
 
         if current is None:
@@ -141,8 +188,9 @@ class Monitor:
                 json.dumps({**finding.details, "history": history}),
             )
             self.open[key] = OpenAnomaly(row["id"], finding.kind, finding.severity, row["started_at"], history)
+            self.anomaly_windows[machine_id][row["id"]] = (row["started_at"].timestamp(), None)
             log.info("opened anomaly %s: %s / %s", row["id"], machine_id, finding.message)
-            await hub.broadcast({"type": "anomaly", "event": "opened", "data": serialize(row)})
+            await self._emit("opened", row)
             return
 
         current.absent_since = None
@@ -157,7 +205,7 @@ class Monitor:
             current.id, finding.kind, finding.severity, finding.message,
             json.dumps({**finding.details, "history": current.history}),
         )
-        await hub.broadcast({"type": "anomaly", "event": "escalated" if changed else "updated", "data": serialize(row)})
+        await self._emit("escalated" if changed else "updated", row)
 
 
 def serialize(row: asyncpg.Record | None) -> dict | None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from contextlib import asynccontextmanager
 from typing import Literal
@@ -10,6 +11,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from . import db
+from .agents.service import IncidentError, IncidentService, serialize_incident
+from .agents.trace import serialize_step
 from .anomaly.monitor import Monitor, serialize
 from .config import settings
 from .hub import hub
@@ -42,6 +45,10 @@ async def lifespan(app: FastAPI):
     app.state.ingestor = ingestor
     app.state.kb = kb
     app.state.monitor = monitor
+    incidents = IncidentService(pool, kb, monitor, ingestor.machines)
+    await incidents.setup()
+    monitor.on_event = incidents.on_anomaly
+    app.state.incidents = incidents
     tasks = [
         asyncio.create_task(ingestor.run()),
         asyncio.create_task(ingestor.flush_forever()),
@@ -51,6 +58,7 @@ async def lifespan(app: FastAPI):
     yield
     for t in tasks:
         t.cancel()
+    await incidents.close()
     await pool.close()
 
 
@@ -209,6 +217,126 @@ async def search_knowledge(
 @app.post("/api/knowledge/reindex")
 async def reindex_knowledge():
     return await app.state.kb.sync_folder()
+
+
+# ---------- agents: incidents and work orders ----------
+class StartIncident(BaseModel):
+    machine_id: str
+
+
+class DecisionRequest(BaseModel):
+    action: Literal["approve", "revise", "reject"]
+    note: str = Field("", max_length=1000)
+    by: str = Field("supervisor", max_length=80)
+
+
+class CompletionRequest(BaseModel):
+    notes: str = Field("", max_length=2000)
+    by: str = Field("technician", max_length=80)
+
+
+def _incident_error(exc: IncidentError) -> HTTPException:
+    msg = str(exc)
+    return HTTPException(404 if msg.startswith("unknown") else 409, msg)
+
+
+@app.get("/api/agents/status")
+async def agents_status():
+    return await app.state.incidents.status()
+
+
+@app.get("/api/incidents")
+async def list_incidents(limit: int = Query(50, ge=1, le=200)):
+    rows = await app.state.pool.fetch(
+        """
+        SELECT i.id, i.machine_id, i.status, i.trigger, i.diagnosis, i.evaluation, i.error,
+               i.created_at, i.updated_at, i.completed_at, m.name AS machine_name,
+               (SELECT w.title FROM work_orders w WHERE w.incident_id = i.id ORDER BY w.revision DESC LIMIT 1) AS work_order_title
+        FROM incidents i JOIN machines m ON m.id = i.machine_id
+        ORDER BY (i.status IN ('awaiting_approval', 'investigating', 'approved')) DESC, i.created_at DESC
+        LIMIT $1
+        """,
+        limit,
+    )
+    return [serialize_incident(r) for r in rows]
+
+
+@app.get("/api/incidents/{incident_id}")
+async def get_incident(incident_id: int):
+    pool = app.state.pool
+    inc = await pool.fetchrow(
+        "SELECT i.*, m.name AS machine_name, m.type AS machine_type FROM incidents i "
+        "JOIN machines m ON m.id = i.machine_id WHERE i.id = $1", incident_id)
+    if inc is None:
+        raise HTTPException(404, "unknown incident")
+    work_orders = await pool.fetch(
+        "SELECT w.*, t.name AS technician_name FROM work_orders w LEFT JOIN technicians t ON t.id = w.technician_id "
+        "WHERE w.incident_id = $1 ORDER BY w.revision DESC", incident_id)
+    steps = await pool.fetch("SELECT * FROM agent_steps WHERE incident_id = $1 ORDER BY id", incident_id)
+    parts = {r["part_number"]: dict(r) for r in await pool.fetch(
+        "SELECT part_number, description, quantity - reserved AS available, location FROM parts_inventory")}
+
+    def wo_out(r):
+        d = dict(r)
+        for k in ("steps", "parts"):
+            if isinstance(d[k], str):
+                d[k] = json.loads(d[k])
+        for p in d["parts"]:
+            p.update({k: v for k, v in parts.get(p["part_number"], {}).items() if k != "part_number"})
+        for k in ("created_at", "decided_at", "completed_at"):
+            if d.get(k) is not None:
+                d[k] = d[k].isoformat()
+        return d
+
+    return {**serialize_incident(inc), "work_orders": [wo_out(w) for w in work_orders],
+            "steps": [serialize_step(s) for s in steps]}
+
+
+@app.post("/api/incidents", status_code=201)
+async def start_incident(req: StartIncident):
+    try:
+        return await app.state.incidents.start(req.machine_id, trigger="manual")
+    except IncidentError as exc:
+        raise _incident_error(exc)
+
+
+@app.post("/api/incidents/{incident_id}/decision", status_code=202)
+async def decide_incident(incident_id: int, req: DecisionRequest):
+    try:
+        await app.state.incidents.decide(incident_id, req.action, req.note, req.by)
+    except IncidentError as exc:
+        raise _incident_error(exc)
+    return {"accepted": req.action}
+
+
+@app.post("/api/incidents/{incident_id}/complete", status_code=202)
+async def complete_incident(incident_id: int, req: CompletionRequest):
+    """The technician reports the job done. In the demo this also repairs the simulated machine."""
+    svc: IncidentService = app.state.incidents
+    try:
+        await svc.complete(incident_id, req.notes, req.by)
+    except IncidentError as exc:
+        raise _incident_error(exc)
+    machine_id = await app.state.pool.fetchval("SELECT machine_id FROM incidents WHERE id = $1", incident_id)
+    if await app.state.pool.fetchval(
+            "SELECT 1 FROM fault_injections WHERE machine_id = $1 AND cleared_at IS NULL", machine_id):
+        await clear_fault(machine_id)
+    return {"accepted": "complete"}
+
+
+@app.post("/api/incidents/{incident_id}/retry", status_code=202)
+async def retry_incident(incident_id: int):
+    try:
+        await app.state.incidents.retry(incident_id)
+    except IncidentError as exc:
+        raise _incident_error(exc)
+    return {"accepted": "retry"}
+
+
+@app.get("/api/inventory")
+async def inventory():
+    rows = await app.state.pool.fetch("SELECT * FROM parts_inventory ORDER BY machine_type NULLS LAST, part_number")
+    return [dict(r) for r in rows]
 
 
 # ---------- live stream ----------

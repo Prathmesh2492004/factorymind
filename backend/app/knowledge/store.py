@@ -43,7 +43,8 @@ class KnowledgeBase:
         self.state = "indexing"
         summary = {"indexed": [], "unchanged": [], "removed": []}
         files = sorted(self.folder.glob("*.md"))
-        existing = {r["slug"]: r["content_hash"] for r in await self.pool.fetch("SELECT slug, content_hash FROM documents")}
+        existing = {r["slug"]: r["content_hash"] for r in await self.pool.fetch(
+            "SELECT slug, content_hash FROM documents WHERE source = 'file'")}
 
         for path in files:
             text = path.read_text(encoding="utf-8")
@@ -57,14 +58,22 @@ class KnowledgeBase:
 
         gone = set(existing) - {p.stem for p in files}
         if gone:
-            await self.pool.execute("DELETE FROM documents WHERE slug = ANY($1::text[])", list(gone))
+            await self.pool.execute(
+                "DELETE FROM documents WHERE source = 'file' AND slug = ANY($1::text[])", list(gone))
             summary["removed"] = sorted(gone)
 
         self.state, self.error = "ready", None
         log.info("knowledge base synced: %s", {k: len(v) for k, v in summary.items()})
         return summary
 
-    async def _index_file(self, slug: str, text: str, digest: str) -> None:
+    async def index_agent_document(self, slug: str, title: str, doc_type: str, machine_type: str | None,
+                                   markdown: str) -> None:
+        """Index text written by an agent (e.g. an incident report) so future diagnoses can retrieve it."""
+        front = f"---\ntitle: {title}\ndoc_type: {doc_type}\nmachine_type: {machine_type or ''}\n---\n"
+        text = front + markdown
+        await self._index_file(slug, text, hashlib.sha256(text.encode()).hexdigest(), source="agent")
+
+    async def _index_file(self, slug: str, text: str, digest: str, source: str = "file") -> None:
         doc = parse_front_matter(text)
         title = doc.meta.get("title", slug)
         chunks = chunk_markdown(doc.body)
@@ -75,13 +84,14 @@ class KnowledgeBase:
         async with self.pool.acquire() as conn, conn.transaction():
             doc_id = await conn.fetchval(
                 """
-                INSERT INTO documents (slug, title, doc_type, machine_type, content_hash)
-                VALUES ($1, $2, $3, $4, $5)
+                INSERT INTO documents (slug, title, doc_type, machine_type, content_hash, source)
+                VALUES ($1, $2, $3, $4, $5, $6)
                 ON CONFLICT (slug) DO UPDATE SET title = EXCLUDED.title, doc_type = EXCLUDED.doc_type,
-                    machine_type = EXCLUDED.machine_type, content_hash = EXCLUDED.content_hash, updated_at = now()
+                    machine_type = EXCLUDED.machine_type, content_hash = EXCLUDED.content_hash,
+                    source = EXCLUDED.source, updated_at = now()
                 RETURNING id
                 """,
-                slug, title, doc.meta.get("doc_type", "guide"), doc.meta.get("machine_type") or None, digest,
+                slug, title, doc.meta.get("doc_type", "guide"), doc.meta.get("machine_type") or None, digest, source,
             )
             await conn.execute("DELETE FROM doc_chunks WHERE document_id = $1", doc_id)
             await conn.executemany(
@@ -94,7 +104,7 @@ class KnowledgeBase:
     async def list_documents(self) -> dict:
         rows = await self.pool.fetch(
             """
-            SELECT d.slug, d.title, d.doc_type, d.machine_type, d.updated_at, count(c.id) AS chunks
+            SELECT d.slug, d.title, d.doc_type, d.machine_type, d.source, d.updated_at, count(c.id) AS chunks
             FROM documents d LEFT JOIN doc_chunks c ON c.document_id = d.id
             GROUP BY d.id ORDER BY d.doc_type, d.title
             """

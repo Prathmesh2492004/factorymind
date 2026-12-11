@@ -33,6 +33,12 @@ services:
 
   backend:
     build: ./backend
+    # LLM settings and the Groq key live in .env (git-ignored); see .env.example.
+    env_file:
+      - path: .env
+        required: false
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # reach Ollama on the host when LLM_PROVIDER=ollama
     environment:
       DATABASE_URL: postgresql://factorymind:factorymind@db:5432/factorymind
       MQTT_HOST: mqtt

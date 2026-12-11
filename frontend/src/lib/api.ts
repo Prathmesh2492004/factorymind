@@ -71,6 +71,7 @@ export interface KnowledgeDocument {
   title: string;
   doc_type: "manual" | "guide" | "incident";
   machine_type: string | null;
+  source: "file" | "agent";
   chunks: number;
   updated_at: string;
 }
@@ -88,6 +89,89 @@ export interface SearchResult {
   doc_type: KnowledgeDocument["doc_type"];
   machine_type: string | null;
 }
+
+export type IncidentStatus = "investigating" | "awaiting_approval" | "approved" | "rejected" | "completed" | "failed";
+export const OPEN_INCIDENT: IncidentStatus[] = ["investigating", "awaiting_approval", "approved"];
+
+export interface Diagnosis {
+  fault_type: string;
+  confidence: number;
+  summary: string;
+  root_cause: string;
+  evidence: string[];
+  urgency: "monitor" | "plan_repair" | "repair_now" | "stop_now";
+  sources: string[];
+}
+
+export interface Incident {
+  id: number;
+  machine_id: string;
+  machine_name?: string;
+  machine_type?: string;
+  status: IncidentStatus;
+  trigger: "auto" | "manual";
+  diagnosis: Diagnosis | null;
+  evaluation: { expected: string | null; predicted: string; correct: boolean } | null;
+  report?: string | null;
+  error: string | null;
+  work_order_title?: string | null;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
+export interface WorkOrder {
+  id: number;
+  revision: number;
+  title: string;
+  priority: "low" | "medium" | "high" | "urgent";
+  status: "pending_approval" | "approved" | "rejected" | "superseded" | "completed";
+  stop_machine: boolean;
+  steps: string[];
+  parts: { part_number: string; quantity: number; in_stock: boolean; description?: string; available?: number; location?: string }[];
+  technician_id: number | null;
+  technician_name: string | null;
+  estimated_hours: number | null;
+  safety_notes: string | null;
+  decision_note: string | null;
+  created_at: string;
+}
+
+export interface AgentStep {
+  id: number;
+  incident_id: number;
+  agent: string;
+  kind: "tool_call" | "tool_result" | "output" | "decision" | "error" | "info";
+  name: string | null;
+  content: Record<string, unknown>;
+  duration_ms: number | null;
+  tokens: number | null;
+  created_at: string;
+}
+
+export interface IncidentDetail extends Incident {
+  work_orders: WorkOrder[];
+  steps: AgentStep[];
+}
+
+export interface AgentsStatus {
+  llm: { provider: string; model: string; configured: boolean };
+  auto_trigger: boolean;
+  running: boolean;
+  queued: number;
+  accuracy: { scored: number; correct: number };
+}
+
+export const INCIDENT_STATUS_LABEL: Record<IncidentStatus, string> = {
+  investigating: "Agents investigating",
+  awaiting_approval: "Awaiting approval",
+  approved: "Approved · repair in progress",
+  rejected: "Rejected",
+  completed: "Completed",
+  failed: "Failed",
+};
+
+export const prettyFault = (f: string) => f.replace(/_/g, " ").replace(/^\w/, (c) => c.toUpperCase());
 
 export interface Point {
   t: number; // epoch ms
@@ -151,6 +235,16 @@ export const api = {
       body: JSON.stringify({ machine_id, fault_type, ramp_seconds }),
     }),
   clearFault: (machine_id: string) => request(`/api/faults/${machine_id}`, { method: "DELETE" }),
+  agentsStatus: () => request<AgentsStatus>("/api/agents/status"),
+  incidents: () => request<Incident[]>("/api/incidents"),
+  incident: (id: number) => request<IncidentDetail>(`/api/incidents/${id}`),
+  startIncident: (machine_id: string) =>
+    request<Incident>("/api/incidents", { method: "POST", body: JSON.stringify({ machine_id }) }),
+  decide: (id: number, action: "approve" | "revise" | "reject", note: string) =>
+    request(`/api/incidents/${id}/decision`, { method: "POST", body: JSON.stringify({ action, note }) }),
+  complete: (id: number, notes: string) =>
+    request(`/api/incidents/${id}/complete`, { method: "POST", body: JSON.stringify({ notes }) }),
+  retry: (id: number) => request(`/api/incidents/${id}/retry`, { method: "POST" }),
   anomalies: (status: "open" | "all" = "open") => request<Anomaly[]>(`/api/anomalies?status=${status}`),
   documents: () =>
     request<{ state: string; error: string | null; documents: KnowledgeDocument[] }>("/api/knowledge/documents"),

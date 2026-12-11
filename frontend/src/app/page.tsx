@@ -15,6 +15,8 @@ import {
   toPoint,
   type ActiveFault,
   type Anomaly,
+  type Incident,
+  OPEN_INCIDENT,
   type FaultType,
   type Machine,
   type Point,
@@ -45,6 +47,24 @@ export default function Dashboard() {
 
   const [anomalies, setAnomalies] = useState<Anomaly[]>([]);
   const [warmingUp, setWarmingUp] = useState(false);
+  const [incidents, setIncidents] = useState<Incident[]>([]);
+  const [agentsReady, setAgentsReady] = useState(false);
+  const [investigating, setInvestigating] = useState<string | null>(null);
+
+  const onIncident = useCallback((inc: Incident) => {
+    setIncidents((prev) => [inc, ...prev.filter((p) => p.id !== inc.id)]);
+  }, []);
+
+  async function investigate(machineId: string) {
+    setInvestigating(machineId);
+    try {
+      onIncident(await api.startIncident(machineId));
+    } catch (e) {
+      setLoadError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setInvestigating(null);
+    }
+  }
 
   const onAnomaly = useCallback((event: string, a: Anomaly) => {
     setAnomalies((prev) => {
@@ -53,7 +73,7 @@ export default function Dashboard() {
     });
   }, []);
 
-  const { latest, series, connection } = useLiveStream({ onFaultsChanged: refreshFaults, onAnomaly });
+  const { latest, series, connection } = useLiveStream({ onFaultsChanged: refreshFaults, onAnomaly, onIncident });
 
   // Initial load
   useEffect(() => {
@@ -63,6 +83,11 @@ export default function Dashboard() {
         setFaultTypes(ft);
         setActiveFaults(af);
         setAnomalies(an);
+      })
+      .then(() => Promise.all([api.incidents(), api.agentsStatus()]))
+      .then(([inc, st]) => {
+        setIncidents(inc);
+        setAgentsReady(st.llm.configured);
       })
       .catch((e) => setLoadError(`Cannot reach the backend (${e.message}). Is docker compose running?`));
   }, []);
@@ -135,10 +160,15 @@ export default function Dashboard() {
   }, [machines, statusOf]);
 
   const faultyIds = new Set(activeFaults.map((f) => f.machine_id));
+  const incidentByMachine: Record<string, Incident> = {};
+  for (const inc of incidents) {
+    if (OPEN_INCIDENT.includes(inc.status) && !incidentByMachine[inc.machine_id]) incidentByMachine[inc.machine_id] = inc;
+  }
+  const awaitingApproval = incidents.filter((i) => i.status === "awaiting_approval").length;
 
   return (
     <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
-      <AppHeader subtitle="Predictive maintenance · Plant floor overview">
+      <AppHeader subtitle="Predictive maintenance · Plant floor overview" awaitingApproval={awaitingApproval}>
           <div className="flex flex-wrap items-center gap-4 text-sm">
             {(["normal", "warning", "critical", "offline"] as Status[]).map((s) => (
               <span key={s} className="inline-flex items-center gap-1.5 text-[var(--muted)]">
@@ -184,7 +214,11 @@ export default function Dashboard() {
               anomalies={anomalies}
               machines={machines}
               warmingUp={warmingUp}
+              incidentByMachine={incidentByMachine}
+              agentsReady={agentsReady}
+              investigating={investigating}
               onSelectMachine={setSelectedId}
+              onInvestigate={investigate}
             />
 
             <div className="flex flex-wrap items-end justify-between gap-4">

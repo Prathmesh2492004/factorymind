@@ -1,22 +1,31 @@
-import { ANOMALY_KIND_LABEL, type Anomaly, type Machine } from "@/lib/api";
+import Link from "next/link";
+import { ANOMALY_KIND_LABEL, INCIDENT_STATUS_LABEL, type Anomaly, type Incident, type Machine } from "@/lib/api";
 import { StatusIcon } from "./StatusBadge";
 
 interface Props {
   anomalies: Anomaly[];
   machines: Machine[];
   warmingUp: boolean;
+  /** Open incident per machine, if the agents are on it. */
+  incidentByMachine: Record<string, Incident>;
+  agentsReady: boolean;
+  investigating: string | null;
   onSelectMachine: (id: string) => void;
+  onInvestigate: (machineId: string) => void;
 }
 
 const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour12: false });
 
-export function AnomalyFeed({ anomalies, machines, warmingUp, onSelectMachine }: Props) {
+export function AnomalyFeed({
+  anomalies, machines, warmingUp, incidentByMachine, agentsReady, investigating, onSelectMachine, onInvestigate,
+}: Props) {
   const nameOf = (id: string) => machines.find((m) => m.id === id)?.name ?? id;
   const sorted = [...anomalies].sort(
     (a, b) =>
       Number(b.severity === "critical") - Number(a.severity === "critical") ||
       b.started_at.localeCompare(a.started_at),
   );
+  const shownAction = new Set<string>(); // one agent action per machine
 
   return (
     <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
@@ -37,11 +46,14 @@ export function AnomalyFeed({ anomalies, machines, warmingUp, onSelectMachine }:
         <ul className="mt-3 divide-y divide-[var(--border)]">
           {sorted.map((a) => {
             const steps = a.details.history ?? [];
+            const incident = incidentByMachine[a.machine_id];
+            const showAction = !shownAction.has(a.machine_id);
+            shownAction.add(a.machine_id);
             return (
-              <li key={a.id}>
+              <li key={a.id} className="flex items-start gap-3 py-2.5">
                 <button
                   onClick={() => onSelectMachine(a.machine_id)}
-                  className="flex w-full items-start gap-3 py-2.5 text-left hover:bg-[var(--surface-2)]"
+                  className="flex min-w-0 flex-1 items-start gap-3 text-left hover:opacity-90"
                 >
                   <span className="mt-0.5">
                     <StatusIcon status={a.severity} size={14} />
@@ -63,6 +75,30 @@ export function AnomalyFeed({ anomalies, machines, warmingUp, onSelectMachine }:
                     </span>
                   </span>
                 </button>
+                {showAction && (
+                  <div className="shrink-0 pt-0.5">
+                    {incident ? (
+                      <Link
+                        href={`/incidents?id=${incident.id}`}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border)] px-2.5 py-1 text-xs hover:border-[var(--border-strong)]"
+                      >
+                        {incident.status === "investigating" && (
+                          <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--series-1)]" aria-hidden />
+                        )}
+                        {INCIDENT_STATUS_LABEL[incident.status]} →
+                      </Link>
+                    ) : (
+                      <button
+                        disabled={!agentsReady || investigating === a.machine_id}
+                        onClick={() => onInvestigate(a.machine_id)}
+                        title={agentsReady ? "Start an agent investigation" : "Add a Groq API key in .env to enable agents"}
+                        className="rounded-md border border-[var(--border-strong)] px-2.5 py-1 text-xs hover:bg-[var(--surface-2)] disabled:opacity-50"
+                      >
+                        {investigating === a.machine_id ? "Starting…" : "Investigate"}
+                      </button>
+                    )}
+                  </div>
+                )}
               </li>
             );
           })}

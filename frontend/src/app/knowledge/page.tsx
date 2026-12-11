@@ -173,6 +173,7 @@ export default function KnowledgePage() {
                 <div className="text-sm">{d.title}</div>
                 <div className="mt-0.5 text-xs text-[var(--muted)]">
                   {DOC_TYPE_LABEL[d.doc_type]} · {d.machine_type ?? "all machines"} · {d.chunks} chunks
+                  {d.source === "agent" && <> · written by the Reporter agent</>}
                 </div>
               </li>
             ))}

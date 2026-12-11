@@ -1,13 +1,17 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { WS_URL, type Anomaly, type Point, type Reading, toPoint } from "@/lib/api";
+import { WS_URL, type AgentStep, type Anomaly, type Incident, type Point, type Reading, toPoint } from "@/lib/api";
 
 export type AnomalyEvent = "opened" | "updated" | "escalated" | "resolved";
 
 interface Handlers {
-  onFaultsChanged: () => void;
-  onAnomaly: (event: AnomalyEvent, anomaly: Anomaly) => void;
+  onFaultsChanged?: () => void;
+  onAnomaly?: (event: AnomalyEvent, anomaly: Anomaly) => void;
+  onIncident?: (incident: Incident) => void;
+  onAgentStep?: (step: AgentStep) => void;
+  /** Set false on pages that don't show sensor data, to skip ~6 readings/s. */
+  readings?: boolean;
 }
 
 const BUFFER_SECONDS = 60 * 60; // keep up to 1h of live points per machine in memory
@@ -41,9 +45,13 @@ export function useLiveStream(handlers: Handlers) {
       ws.onmessage = (ev) => {
         lastMessageAt.current = Date.now();
         const msg = JSON.parse(ev.data);
-        if (msg.type === "reading") pending.current.push(msg.data as Reading);
-        else if (msg.type === "faults_changed") handlersRef.current.onFaultsChanged();
-        else if (msg.type === "anomaly" && msg.data) handlersRef.current.onAnomaly(msg.event, msg.data as Anomaly);
+        const h = handlersRef.current;
+        if (msg.type === "reading") {
+          if (h.readings !== false) pending.current.push(msg.data as Reading);
+        } else if (msg.type === "faults_changed") h.onFaultsChanged?.();
+        else if (msg.type === "anomaly" && msg.data) h.onAnomaly?.(msg.event, msg.data as Anomaly);
+        else if (msg.type === "incident") h.onIncident?.(msg.data as Incident);
+        else if (msg.type === "agent_step") h.onAgentStep?.(msg.data as AgentStep);
       };
       ws.onclose = () => {
         if (closed) return;

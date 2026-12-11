@@ -3,9 +3,9 @@
 Predictive maintenance for IoT machines, with AI agents that detect, diagnose and plan repairs.
 A human approves every work order before it is created.
 
-> **Status: Week 2 done.** Live telemetry, explainable anomaly detection with time-to-limit prediction, and a
-> hybrid-search knowledge base (RAG retrieval) over equipment manuals and past incidents.
-> The LangGraph agents arrive in week 3.
+> **Status: Week 3 done.** Live telemetry, explainable anomaly detection with time-to-limit prediction, a
+> hybrid-search knowledge base (RAG retrieval), and LangGraph agents that diagnose faults, plan work orders,
+> wait for a supervisor's approval and write incident reports back into the knowledge base.
 
 ## Architecture
 
@@ -20,6 +20,9 @@ A human approves every work order before it is created.
  knowledge/*.md ──► chunk by heading ──► bge-small embeddings (local) ──► pgvector + Postgres full text
                                                                               │
                                               /api/knowledge/search ◄── hybrid search (RRF)
+
+ anomaly (critical, or open ≥ 30 s) ──► LangGraph: triage ► diagnose ► plan ► ⏸ supervisor approval
+                                                   ► reserve parts ► ⏸ technician done ► report ► knowledge base
 ```
 
 The ingestion layer doesn't depend on the hardware: anything that publishes JSON to `factory/<machine_id>/telemetry`
@@ -30,6 +33,7 @@ is handled the same way, whether it's the simulator, a dataset replayer or a rea
 | Frontend | Next.js 16, TypeScript, Tailwind CSS 4, Recharts, WebSockets |
 | Backend | FastAPI, asyncpg, aiomqtt, NumPy, pytest |
 | Database | PostgreSQL 17 + TimescaleDB (sensor data) + pgvector (HNSW index) + full-text search |
+| Agents | LangGraph (interrupts + Postgres checkpointer), LangChain tool calling, Groq (free tier) or local Ollama |
 | AI / retrieval | fastembed with BAAI/bge-small-en-v1.5 (runs locally on CPU, no API key) |
 | Messaging | MQTT (Eclipse Mosquitto) |
 | Infra | Docker Compose, SQL migration runner |
@@ -39,6 +43,7 @@ is handled the same way, whether it's the simulator, a dataset replayer or a rea
 Requires Docker Desktop and Node 20+.
 
 ```bash
+cp .env.example .env                         # paste a free key from console.groq.com into GROQ_API_KEY
 docker compose up -d --build                 # MQTT, database, backend (:8000), simulator
 cd frontend && npm install && npm run dev    # dashboard on http://localhost:3000
 ```
@@ -47,10 +52,15 @@ API docs: http://localhost:8000/docs. On first start the backend downloads the e
 and indexes the knowledge base. The anomaly monitor needs about 12 minutes of data to learn each machine's normal
 behaviour; limit and sensor checks work immediately.
 
+To use a local model instead of Groq, set `LLM_PROVIDER=ollama` and `OLLAMA_MODEL` (for example `qwen3:4b`) in
+`.env`. After changing `.env`, run `docker compose up -d backend` (a plain restart does not reload it).
+
 Tests:
 
 ```bash
 docker compose run --rm --no-deps -v ./backend/tests:/app/tests backend sh -c "pip install -q pytest && pytest -q tests"
+# full agent workflow against the real database, with a scripted LLM:
+docker compose run --rm -e FM_INTEGRATION=1 -v ./backend/tests:/app/tests backend sh -c "pip install -q pytest && pytest -q tests/test_graph_integration.py"
 ```
 
 ## Anomaly detection
@@ -69,14 +79,14 @@ Design choices:
 - **Baselines span a full load cycle.** Each baseline covers 15 to 2 minutes ago and needs at least 10 minutes of
   data. A shorter baseline sees only part of the normal load swing and raises false alarms (there is a regression
   test for this).
-- **Baselines freeze during an anomaly**, so a long fault never becomes the new normal.
+- **Faulty data never becomes "normal".** Baselines freeze during an anomaly, and every anomaly period (plus 2
+  minutes before it, when the fault was already ramping up) is excluded from baseline data. The periods are read
+  back from the database on start-up, so this also holds after a restart in the middle of a fault.
 - **One anomaly per machine and metric, escalating in place.** For example: unusual level → rising trend →
   limit breach, with the history kept. The agents get one evolving incident instead of duplicate alerts.
 - **Resolves automatically** 20 seconds after the condition clears.
 - **Tested against false positives.** Healthy signals across four load-cycle phases, from start-up through 40
   minutes, must raise no alarm.
-
-Known limitation: if the backend restarts during a fault, the new baseline is learned from data that includes the fault.
 
 ## Knowledge base (RAG retrieval)
 
@@ -90,6 +100,31 @@ The equipment and incidents are fictional, written for this demo. On start-up, c
 Search combines both rankings with **reciprocal rank fusion**. Semantic search matches meaning ("motor getting hot"
 finds "cooling fan cracked"); keyword search matches exact terms like part number `FM-B-6309`. Results can be
 filtered by machine type. Try it on the **Knowledge base** page or at `GET /api/knowledge/search?q=...`.
+
+## Agents (LangGraph)
+
+When an anomaly is critical, or stays open for 30 seconds, an incident starts automatically (or click
+**Investigate** on the dashboard). The workflow is a LangGraph state graph, checkpointed in Postgres, so a
+pending approval survives a backend restart.
+
+| Step | Who | What it does |
+|---|---|---|
+| Triage | code | Builds a compact context: limits, open anomalies, per-metric now / 60 s max / trend / σ from normal |
+| Diagnose | Diagnosis agent | Calls `search_knowledge` and `get_sensor_trend`, then submits a structured diagnosis (fault type, confidence, evidence, urgency, sources) |
+| Plan | Planner agent | Calls `check_parts` and `find_technicians`, then submits a work order. Part numbers and technician are validated; errors go back to the model |
+| Approval | supervisor (human) | `interrupt()`: **Approve**, **Request changes** (the planner revises; old revision is kept as superseded) or **Reject** |
+| Execute | code | Reserves the parts |
+| Done | technician (human) | `interrupt()`: marks the work done; parts are consumed |
+| Report | Reporter agent | Writes the incident report, which is indexed into the knowledge base for future diagnoses |
+
+Design choices:
+- **Structured output through a submit tool.** Each agent finishes by calling `submit_*` with a Pydantic schema.
+  Invalid submissions are returned to the model with the validation error, so it works with any tool-calling
+  model (Groq or a small local Ollama model), not only providers with native JSON mode.
+- **Every step is traced** (`agent_steps`: tool calls, results, outputs, decisions, durations, tokens) and streamed
+  live to the **Incidents** page.
+- **Scored against ground truth.** The diagnosis is compared with the fault injected in the simulator; the agents
+  never see that table. Accuracy is shown on the Incidents page.
 
 ## Simulated faults
 
@@ -116,12 +151,18 @@ It exists to score their diagnoses (evaluation set).
 | `GET /api/knowledge/search?q=&machine_type=&k=` | Hybrid search over the knowledge base |
 | `GET /api/knowledge/documents` · `POST /api/knowledge/reindex` | Indexed documents · re-index the folder |
 | `POST /api/faults` · `DELETE /api/faults/{machine_id}` | Inject / repair a simulated fault |
-| `WS /ws/live` | Live readings, anomaly and fault events |
+| `GET /api/agents/status` | LLM provider, queue, diagnosis accuracy |
+| `GET /api/incidents` · `GET /api/incidents/{id}` | Incidents · detail with work orders and agent trace |
+| `POST /api/incidents` | Start an investigation for a machine |
+| `POST /api/incidents/{id}/decision` | Supervisor: `approve`, `revise` (with note) or `reject` |
+| `POST /api/incidents/{id}/complete` · `POST /api/incidents/{id}/retry` | Mark work done · retry a failed run |
+| `GET /api/inventory` | Spare parts with stock and reservations |
+| `WS /ws/live` | Live readings, anomaly, fault, incident and agent-step events |
 
 ## Roadmap
 
 - [x] **Week 1:** Simulator, MQTT, TimescaleDB, live dashboard, fault injection
 - [x] **Week 2:** Explainable anomaly detection with time-to-limit prediction; hybrid RAG retrieval over manuals and incidents
-- [ ] **Week 3:** LangGraph agents (Monitor → Diagnose → Plan → human approval → Report) with tool calling
-- [ ] **Week 4:** Work-order approval UI, chat with plant data, auth and roles, agent trace viewer
+- [x] **Week 3:** LangGraph agents (Triage → Diagnose → Plan → human approval → Report) with tool calling, approval UI, live trace
+- [ ] **Week 4:** Chat with plant data, auth and roles, richer trace viewer
 - [ ] **Week 5:** MCP server, evaluation on NASA IMS / CWRU bearing datasets, CI, deploy
