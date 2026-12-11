@@ -5,6 +5,7 @@ services:
     name: factorymind-api
     runtime: docker
     plan: free
+    region: singapore            # same region as the Neon database
     dockerfilePath: ./backend/Dockerfile
     dockerContext: .
     healthCheckPath: /api/health
