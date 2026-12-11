@@ -32,7 +32,9 @@ services:
       retries: 20
 
   backend:
-    build: ./backend
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
     # LLM settings and the Groq key live in .env (git-ignored); see .env.example.
     env_file:
       - path: .env

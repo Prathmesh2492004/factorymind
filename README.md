@@ -1,11 +1,13 @@
 # FactoryMind
 
+[![CI](https://github.com/Prathmesh2492004/factorymind/actions/workflows/ci.yml/badge.svg)](https://github.com/Prathmesh2492004/factorymind/actions/workflows/ci.yml)
+
 Predictive maintenance for IoT machines, with AI agents that detect, diagnose and plan repairs.
 A human approves every work order before it is created.
 
-> **Status: Week 3 done.** Live telemetry, explainable anomaly detection with time-to-limit prediction, a
-> hybrid-search knowledge base (RAG retrieval), and LangGraph agents that diagnose faults, plan work orders,
-> wait for a supervisor's approval and write incident reports back into the knowledge base.
+> **Status: feature-complete.** Live telemetry, explainable anomaly detection (evaluated on real bearing data),
+> a hybrid-search knowledge base, LangGraph agents with human approval, a plant chat assistant, logins with roles,
+> an MCP server and CI. Deploy files for a free Render + Neon + Vercel setup are ready ([docs/DEPLOY.md](docs/DEPLOY.md)).
 
 ## Architecture
 
@@ -23,6 +25,9 @@ A human approves every work order before it is created.
 
  anomaly (critical, or open ≥ 30 s) ──► LangGraph: triage ► diagnose ► plan ► ⏸ supervisor approval
                                                    ► reserve parts ► ⏸ technician done ► report ► knowledge base
+
+ "Ask the plant" chat ──► tool-calling assistant ──► live status, history, incidents, parts, knowledge base
+ Claude Desktop / any MCP client ──stdio──► MCP server ──► REST API (read-only)
 ```
 
 The ingestion layer doesn't depend on the hardware: anything that publishes JSON to `factory/<machine_id>/telemetry`
@@ -36,7 +41,9 @@ is handled the same way, whether it's the simulator, a dataset replayer or a rea
 | Agents | LangGraph (interrupts + Postgres checkpointer), LangChain tool calling, Groq (free tier) or local Ollama |
 | AI / retrieval | fastembed with BAAI/bge-small-en-v1.5 (runs locally on CPU, no API key) |
 | Messaging | MQTT (Eclipse Mosquitto) |
-| Infra | Docker Compose, SQL migration runner |
+| Auth | Roles (operator, supervisor, technician, admin), scrypt password hashes, HMAC-signed tokens |
+| Integrations | MCP server (Model Context Protocol, Python SDK) |
+| Infra | Docker Compose, SQL migration runner, GitHub Actions CI, Render / Neon / Vercel deploy config |
 
 ## Run it
 
@@ -52,6 +59,9 @@ API docs: http://localhost:8000/docs. On first start the backend downloads the e
 and indexes the knowledge base. The anomaly monitor needs about 12 minutes of data to learn each machine's normal
 behaviour; limit and sensor checks work immediately.
 
+Sign in with a demo account: `operator`, `supervisor`, `technician` or `admin`. The password is `DEMO_PASSWORD`
+from `.env` (default `factorymind`). Dashboards are readable without signing in.
+
 To use a local model instead of Groq, set `LLM_PROVIDER=ollama` and `OLLAMA_MODEL` (for example `qwen3:4b`) in
 `.env`. After changing `.env`, run `docker compose up -d backend` (a plain restart does not reload it).
 
@@ -59,9 +69,12 @@ Tests:
 
 ```bash
 docker compose run --rm --no-deps -v ./backend/tests:/app/tests backend sh -c "pip install -q pytest && pytest -q tests"
-# full agent workflow against the real database, with a scripted LLM:
-docker compose run --rm -e FM_INTEGRATION=1 -v ./backend/tests:/app/tests backend sh -c "pip install -q pytest && pytest -q tests/test_graph_integration.py"
+# plus the integration tests (agent workflow with a scripted LLM against the database, MCP server over stdio):
+docker compose run --rm -e FM_INTEGRATION=1 -e FACTORYMIND_API=http://backend:8000 -v ./backend/tests:/app/tests backend sh -c "pip install -q pytest && pytest -q tests"
 ```
+
+CI runs all of them on every push, against plain Postgres + pgvector with the embedded simulator (the cloud
+setup), plus lint, type check and a production build of the frontend.
 
 ## Anomaly detection
 
@@ -126,6 +139,55 @@ Design choices:
 - **Scored against ground truth.** The diagnosis is compared with the fault injected in the simulator; the agents
   never see that table. Accuracy is shown on the Incidents page.
 
+## Roles
+
+| Role | Can |
+|---|---|
+| Operator | Inject demo faults, start investigations, use the chat |
+| Supervisor | Everything an operator can, plus approve, revise or reject work orders |
+| Technician | Mark approved work done, repair simulated faults, use the chat |
+| Admin | Everything, plus re-index the knowledge base |
+
+The backend enforces the roles on every write endpoint, and the UI explains why an action is unavailable. Work
+orders record who decided and who completed them.
+
+## Ask the plant (chat)
+
+A tool-calling assistant answers questions such as "Which machines need attention right now?" or "What happened
+with pump-1 today?". It calls read-only tools (plant status, anomaly and incident history, sensor statistics,
+spare parts, knowledge search), answers with numbers and FM / WO references, and shows which sources it used.
+It keeps the conversation, so follow-up questions work. Questions and answers are stored in `chat_messages`.
+
+## MCP server
+
+`app/mcp_server.py` exposes the plant to Claude Desktop or any MCP client, over stdio, with read-only tools:
+`plant_status`, `list_anomalies`, `list_incidents`, `get_incident`, `sensor_history`, `search_knowledge`,
+`spare_parts`. With the stack running, add this to Claude Desktop's `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "factorymind": {
+      "command": "docker",
+      "args": ["exec", "-i", "factorymind-backend-1", "python", "-m", "app.mcp_server"]
+    }
+  }
+}
+```
+
+## Evaluation on real bearing data
+
+The anomaly detectors were run, unchanged, on the [CWRU bearing dataset](https://engineering.case.edu/bearingdatacenter)
+(real accelerometer data from bearings with seeded inner-race, outer-race and ball defects):
+
+- **Vibration RMS:** all 6 fault recordings flagged critical within the first full window; **0 false alarms** on
+  held-out healthy data, including a motor load the baseline never saw.
+- **Kurtosis:** misses small ball defects. Ball faults make weaker impacts, which is why the monitor combines
+  detectors.
+- CWRU defects are abrupt, so this tests detection, not how early slow wear is caught.
+
+Full table, method, caveats and how to reproduce: [backend/eval/RESULTS.md](backend/eval/RESULTS.md).
+
 ## Simulated faults
 
 Each fault ramps from 0 to full severity over a configurable time, so it can be caught early.
@@ -157,6 +219,8 @@ It exists to score their diagnoses (evaluation set).
 | `POST /api/incidents/{id}/decision` | Supervisor: `approve`, `revise` (with note) or `reject` |
 | `POST /api/incidents/{id}/complete` · `POST /api/incidents/{id}/retry` | Mark work done · retry a failed run |
 | `GET /api/inventory` | Spare parts with stock and reservations |
+| `POST /api/auth/login` · `GET /api/auth/me` | Sign in (returns a token) · current user |
+| `POST /api/chat` | Ask the plant assistant (signed in) |
 | `WS /ws/live` | Live readings, anomaly, fault, incident and agent-step events |
 
 ## Roadmap
@@ -164,5 +228,6 @@ It exists to score their diagnoses (evaluation set).
 - [x] **Week 1:** Simulator, MQTT, TimescaleDB, live dashboard, fault injection
 - [x] **Week 2:** Explainable anomaly detection with time-to-limit prediction; hybrid RAG retrieval over manuals and incidents
 - [x] **Week 3:** LangGraph agents (Triage → Diagnose → Plan → human approval → Report) with tool calling, approval UI, live trace
-- [ ] **Week 4:** Chat with plant data, auth and roles, richer trace viewer
-- [ ] **Week 5:** MCP server, evaluation on NASA IMS / CWRU bearing datasets, CI, deploy
+- [x] **Week 4:** Chat with plant data, logins and roles, trace timeline with filters
+- [x] **Week 5:** MCP server, evaluation on CWRU bearing data, CI, deploy-ready config (cloud mode without MQTT or TimescaleDB)
+- [ ] **Next:** go live on Render + Neon + Vercel; run-to-failure evaluation (NASA IMS); ESP32 sensor as a real data source

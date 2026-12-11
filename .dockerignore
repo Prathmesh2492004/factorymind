@@ -1,0 +1,9 @@
+# Backend image is built from the repo root: keep secrets, data and the frontend out of it.
+.env
+.env.*
+.git
+data
+frontend
+**/__pycache__
+**/.pytest_cache
+**/node_modules

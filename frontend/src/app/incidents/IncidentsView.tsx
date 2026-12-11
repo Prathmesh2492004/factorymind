@@ -8,6 +8,7 @@ import { DiagnosisCard } from "@/components/incidents/DiagnosisCard";
 import { WorkOrderCard } from "@/components/incidents/WorkOrderCard";
 import { Markdown } from "@/components/Markdown";
 import { useLiveStream } from "@/hooks/useLiveStream";
+import { can, useSession } from "@/lib/auth";
 import {
   INCIDENT_STATUS_LABEL,
   api,
@@ -39,6 +40,7 @@ function StatusChip({ status }: { status: IncidentStatus }) {
 
 export function IncidentsView() {
   const params = useSearchParams();
+  const user = useSession();
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [chosenId, setChosenId] = useState<number | null>(null);
   const [detail, setDetail] = useState<IncidentDetail | null>(null);
@@ -212,7 +214,8 @@ export function IncidentsView() {
                   <p className="font-medium">The investigation failed</p>
                   <p className="mt-1 break-words text-[var(--muted)]">{current.error}</p>
                   <button
-                    disabled={busy}
+                    disabled={busy || !can(user, "operator", "supervisor")}
+                    title={can(user, "operator", "supervisor") ? undefined : "Sign in as an operator or supervisor"}
                     onClick={() => act(() => api.retry(current.id))}
                     className="mt-3 rounded-lg border border-[var(--border-strong)] px-3 py-1.5 text-sm hover:bg-[var(--surface-2)] disabled:opacity-50"
                   >

@@ -1,0 +1,29 @@
+# Render Blueprint for the backend (free plan). See docs/DEPLOY.md.
+# One container: API + agents + embedded simulator (no MQTT broker). Database: Neon (Postgres + pgvector).
+services:
+  - type: web
+    name: factorymind-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATABASE_URL          # Neon *direct* (non-pooled) connection string, with sslmode=require
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-120b
+      - key: CORS_ORIGINS          # the Vercel URL of the frontend
+        sync: false
+      - key: DEMO_PASSWORD
+        sync: false
+      - key: AUTH_SECRET
+        generateValue: true
+      - key: SIMULATOR_MODE
+        value: embedded
+      - key: READINGS_RETENTION_HOURS
+        value: "24"
+      - key: FASTEMBED_CACHE_PATH
+        value: /tmp/models

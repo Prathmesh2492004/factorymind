@@ -164,8 +164,8 @@ def build_graph(deps: Deps) -> StateGraph:
         action, note, by = decision["action"], decision.get("note", ""), decision.get("by", "supervisor")
         status = {"approve": "approved", "revise": "superseded", "reject": "rejected"}[action]
         await pool.execute(
-            "UPDATE work_orders SET status = $2, decision_note = $3, decided_at = now() WHERE id = $1",
-            state["work_order_id"], status, note or None)
+            "UPDATE work_orders SET status = $2, decision_note = $3, decided_at = now(), decided_by = $4 WHERE id = $1",
+            state["work_order_id"], status, note or None, by)
         await tracer(state).log("supervisor", "decision", action, {"note": note, "by": by,
                                                                    "work_order_id": state["work_order_id"]})
         update: dict = {"decision": decision}
@@ -195,8 +195,8 @@ def build_graph(deps: Deps) -> StateGraph:
         parts = json.loads(wo["parts"]) if isinstance(wo["parts"], str) else wo["parts"]
         async with pool.acquire() as conn, conn.transaction():
             await conn.execute(
-                "UPDATE work_orders SET status = 'completed', completed_at = now() WHERE id = $1",
-                state["work_order_id"])
+                "UPDATE work_orders SET status = 'completed', completed_at = now(), completed_by = $2 WHERE id = $1",
+                state["work_order_id"], completion.get("by"))
             for p in parts:  # consume what was reserved
                 await conn.execute(
                     "UPDATE parts_inventory SET quantity = greatest(quantity - $2, 0), "

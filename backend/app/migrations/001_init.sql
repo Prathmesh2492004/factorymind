@@ -1,5 +1,11 @@
 -- FactoryMind schema (week 1: machines + sensor time-series)
-CREATE EXTENSION IF NOT EXISTS timescaledb;
+-- TimescaleDB is used when the server has it (local Docker); managed Postgres without it
+-- (e.g. Neon) falls back to a plain table, and the backend deletes old readings itself.
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'timescaledb') THEN
+        CREATE EXTENSION IF NOT EXISTS timescaledb;
+    END IF;
+END $$;
 CREATE EXTENSION IF NOT EXISTS vector;  -- used by the RAG layer in week 2
 
 CREATE TABLE IF NOT EXISTS machines (
@@ -26,11 +32,15 @@ CREATE TABLE IF NOT EXISTS sensor_readings (
     rpm             REAL
 );
 
-SELECT create_hypertable('sensor_readings', 'time', if_not_exists => TRUE);
 CREATE INDEX IF NOT EXISTS idx_readings_machine_time ON sensor_readings (machine_id, time DESC);
 
--- Keep 7 days of raw data so the demo database never grows unbounded
-SELECT add_retention_policy('sensor_readings', INTERVAL '7 days', if_not_exists => TRUE);
+-- Hypertable + 7-day retention when TimescaleDB is available.
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'timescaledb') THEN
+        PERFORM create_hypertable('sensor_readings', 'time', if_not_exists => TRUE);
+        PERFORM add_retention_policy('sensor_readings', INTERVAL '7 days', if_not_exists => TRUE);
+    END IF;
+END $$;
 
 -- Ground truth of injected faults. Agents never read this table:
 -- it exists to score the agents' diagnoses later (evaluation set).

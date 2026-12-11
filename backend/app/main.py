@@ -6,11 +6,14 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from . import db
+from .auth import User, authenticate, current_user, ensure_demo_users, make_token, require
+from .agents import chat as chat_agent
+from .agents.llm import LLMNotConfigured, get_llm
 from .agents.service import IncidentError, IncidentService, serialize_incident
 from .agents.trace import serialize_step
 from .anomaly.monitor import Monitor, serialize
@@ -36,6 +39,7 @@ FAULT_TYPES = {
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     pool = await db.connect()
+    await ensure_demo_users(pool)
     ingestor = Ingestor(pool)
     await ingestor.load_machines()
     monitor = Monitor(pool, ingestor.machines)
@@ -50,8 +54,9 @@ async def lifespan(app: FastAPI):
     monitor.on_event = incidents.on_anomaly
     app.state.incidents = incidents
     tasks = [
-        asyncio.create_task(ingestor.run()),
+        asyncio.create_task(ingestor.run_embedded() if settings.simulator_mode == "embedded" else ingestor.run()),
         asyncio.create_task(ingestor.flush_forever()),
+        asyncio.create_task(ingestor.prune_forever()),
         asyncio.create_task(monitor.run()),
         asyncio.create_task(kb.sync_folder_in_background()),
     ]
@@ -87,6 +92,25 @@ async def health():
             "knowledge": {"state": app.state.kb.state}}
 
 
+# ---------- auth ----------
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=40)
+    password: str = Field(min_length=1, max_length=200)
+
+
+@app.post("/api/auth/login")
+async def login(req: LoginRequest):
+    user = await authenticate(app.state.pool, req.username, req.password)
+    if user is None:
+        raise HTTPException(401, "Wrong username or password")
+    return {"token": make_token(user), "user": user.public()}
+
+
+@app.get("/api/auth/me")
+async def me(user: User = Depends(current_user)):
+    return user.public()
+
+
 # ---------- machines ----------
 @app.get("/api/machines")
 async def list_machines():
@@ -101,11 +125,11 @@ async def list_machines():
 async def machine_readings(machine_id: str, minutes: int = Query(15, ge=1, le=7 * 24 * 60)):
     if machine_id not in _ingestor().machines:
         raise HTTPException(404, "unknown machine")
-    # Aim for ~600 points whatever the window, using TimescaleDB time buckets.
+    # Aim for ~600 points whatever the window (date_bin works with or without TimescaleDB).
     bucket_seconds = max(1, (minutes * 60) // 600)
     rows = await app.state.pool.fetch(
         """
-        SELECT time_bucket(make_interval(secs => $3), time) AS ts,
+        SELECT date_bin(make_interval(secs => $3), time, TIMESTAMPTZ 'epoch') AS ts,
                round(avg(temperature)::numeric, 2)::float AS temperature,
                round(avg(vibration)::numeric, 3)::float AS vibration,
                round(avg(current)::numeric, 2)::float AS current,
@@ -142,7 +166,7 @@ async def active_faults():
 
 
 @app.post("/api/faults", status_code=201)
-async def inject_fault(req: FaultRequest):
+async def inject_fault(req: FaultRequest, user: User = Depends(require("operator", "supervisor"))):
     ing = _ingestor()
     if req.machine_id not in ing.machines:
         raise HTTPException(404, "unknown machine")
@@ -165,7 +189,11 @@ async def inject_fault(req: FaultRequest):
 
 
 @app.delete("/api/faults/{machine_id}")
-async def clear_fault(machine_id: str):
+async def clear_fault(machine_id: str, user: User = Depends(require("operator", "supervisor", "technician"))):
+    return await _clear_fault(machine_id)
+
+
+async def _clear_fault(machine_id: str) -> dict:
     ing = _ingestor()
     if machine_id not in ing.machines:
         raise HTTPException(404, "unknown machine")
@@ -215,7 +243,7 @@ async def search_knowledge(
 
 
 @app.post("/api/knowledge/reindex")
-async def reindex_knowledge():
+async def reindex_knowledge(user: User = Depends(require("admin"))):
     return await app.state.kb.sync_folder()
 
 
@@ -227,12 +255,10 @@ class StartIncident(BaseModel):
 class DecisionRequest(BaseModel):
     action: Literal["approve", "revise", "reject"]
     note: str = Field("", max_length=1000)
-    by: str = Field("supervisor", max_length=80)
 
 
 class CompletionRequest(BaseModel):
     notes: str = Field("", max_length=2000)
-    by: str = Field("technician", max_length=80)
 
 
 def _incident_error(exc: IncidentError) -> HTTPException:
@@ -293,7 +319,7 @@ async def get_incident(incident_id: int):
 
 
 @app.post("/api/incidents", status_code=201)
-async def start_incident(req: StartIncident):
+async def start_incident(req: StartIncident, user: User = Depends(require("operator", "supervisor"))):
     try:
         return await app.state.incidents.start(req.machine_id, trigger="manual")
     except IncidentError as exc:
@@ -301,31 +327,31 @@ async def start_incident(req: StartIncident):
 
 
 @app.post("/api/incidents/{incident_id}/decision", status_code=202)
-async def decide_incident(incident_id: int, req: DecisionRequest):
+async def decide_incident(incident_id: int, req: DecisionRequest, user: User = Depends(require("supervisor"))):
     try:
-        await app.state.incidents.decide(incident_id, req.action, req.note, req.by)
+        await app.state.incidents.decide(incident_id, req.action, req.note, user.name)
     except IncidentError as exc:
         raise _incident_error(exc)
     return {"accepted": req.action}
 
 
 @app.post("/api/incidents/{incident_id}/complete", status_code=202)
-async def complete_incident(incident_id: int, req: CompletionRequest):
+async def complete_incident(incident_id: int, req: CompletionRequest, user: User = Depends(require("technician", "supervisor"))):
     """The technician reports the job done. In the demo this also repairs the simulated machine."""
     svc: IncidentService = app.state.incidents
     try:
-        await svc.complete(incident_id, req.notes, req.by)
+        await svc.complete(incident_id, req.notes, user.name)
     except IncidentError as exc:
         raise _incident_error(exc)
     machine_id = await app.state.pool.fetchval("SELECT machine_id FROM incidents WHERE id = $1", incident_id)
     if await app.state.pool.fetchval(
             "SELECT 1 FROM fault_injections WHERE machine_id = $1 AND cleared_at IS NULL", machine_id):
-        await clear_fault(machine_id)
+        await _clear_fault(machine_id)
     return {"accepted": "complete"}
 
 
 @app.post("/api/incidents/{incident_id}/retry", status_code=202)
-async def retry_incident(incident_id: int):
+async def retry_incident(incident_id: int, user: User = Depends(require("operator", "supervisor"))):
     try:
         await app.state.incidents.retry(incident_id)
     except IncidentError as exc:
@@ -337,6 +363,43 @@ async def retry_incident(incident_id: int):
 async def inventory():
     rows = await app.state.pool.fetch("SELECT * FROM parts_inventory ORDER BY machine_type NULLS LAST, part_number")
     return [dict(r) for r in rows]
+
+
+# ---------- chat ----------
+class ChatTurn(BaseModel):
+    question: str = Field(max_length=2000)
+    answer: str = Field(max_length=8000)
+
+
+class ChatRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+    history: list[ChatTurn] = Field(default_factory=list, max_length=20)
+
+
+@app.post("/api/chat")
+async def chat(req: ChatRequest, user: User = Depends(current_user)):
+    """Ask the plant assistant. Read-only tools; any signed-in role (it uses the LLM quota)."""
+    ing = _ingestor()
+    pool = app.state.pool
+    try:
+        llm = get_llm(temperature=0.1)
+    except LLMNotConfigured as exc:
+        raise HTTPException(503, str(exc))
+    tools = chat_agent.build_chat_tools(pool, app.state.kb, ing.machines, ing.status_of, ing.latest)
+    try:
+        result = await chat_agent.answer(llm, tools, ing.machines, req.question,
+                                         [t.model_dump() for t in req.history])
+    except Exception as exc:
+        log.exception("chat failed")
+        await pool.execute("INSERT INTO chat_messages (user_id, question, error) VALUES ($1, $2, $3)",
+                           user.id, req.question, str(exc)[:1000])
+        raise HTTPException(502, f"The assistant failed: {str(exc)[:300]}")
+    await pool.execute(
+        "INSERT INTO chat_messages (user_id, question, answer, tools, tokens, duration_ms) "
+        "VALUES ($1, $2, $3, $4::jsonb, $5, $6)",
+        user.id, req.question, result["answer"], json.dumps(result["tools"], default=str),
+        result["tokens"], result["duration_ms"])
+    return result
 
 
 # ---------- live stream ----------

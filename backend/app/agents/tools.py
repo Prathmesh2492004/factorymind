@@ -50,7 +50,7 @@ def build_tools(pool: asyncpg.Pool, kb: KnowledgeBase, machine_id: str) -> dict[
         bucket = max(30, minutes * 60 // 15)  # ~15 rows
         rows = await pool.fetch(
             f"""
-            SELECT time_bucket(make_interval(secs => $3), time) AS b,
+            SELECT date_bin(make_interval(secs => $3), time, TIMESTAMPTZ 'epoch') AS b,
                    avg({metric}) AS avg, max({metric}) AS max, count(*) - count({metric}) AS missing
             FROM sensor_readings
             WHERE machine_id = $1 AND time > now() - make_interval(mins => $2)
@@ -81,7 +81,7 @@ def build_tools(pool: asyncpg.Pool, kb: KnowledgeBase, machine_id: str) -> dict[
                 lines.append(f"{p}: NOT a known part number")
             else:
                 stock = f"{r['available']} available" if r["available"] > 0 else "OUT OF STOCK"
-                lines.append(f"{r['part_number']}: {r['description']}, {stock}, {r['location']}")
+                lines.append(f"{r['part_number']} \"{r['description']}\": {stock}, location {r['location']}")
         return "\n".join(lines)
 
     async def find_technicians(skill: str) -> str:

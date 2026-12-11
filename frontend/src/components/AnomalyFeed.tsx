@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { ANOMALY_KIND_LABEL, INCIDENT_STATUS_LABEL, type Anomaly, type Incident, type Machine } from "@/lib/api";
+import { can, useSession } from "@/lib/auth";
 import { StatusIcon } from "./StatusBadge";
 
 interface Props {
@@ -19,6 +20,8 @@ const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour12: fal
 export function AnomalyFeed({
   anomalies, machines, warmingUp, incidentByMachine, agentsReady, investigating, onSelectMachine, onInvestigate,
 }: Props) {
+  const user = useSession();
+  const mayInvestigate = can(user, "operator", "supervisor");
   const nameOf = (id: string) => machines.find((m) => m.id === id)?.name ?? id;
   const sorted = [...anomalies].sort(
     (a, b) =>
@@ -89,9 +92,10 @@ export function AnomalyFeed({
                       </Link>
                     ) : (
                       <button
-                        disabled={!agentsReady || investigating === a.machine_id}
+                        disabled={!agentsReady || !mayInvestigate || investigating === a.machine_id}
                         onClick={() => onInvestigate(a.machine_id)}
-                        title={agentsReady ? "Start an agent investigation" : "Add a Groq API key in .env to enable agents"}
+                        title={!agentsReady ? "Add a Groq API key in .env to enable agents"
+                          : !mayInvestigate ? "Sign in as an operator or supervisor" : "Start an agent investigation"}
                         className="rounded-md border border-[var(--border-strong)] px-2.5 py-1 text-xs hover:bg-[var(--surface-2)] disabled:opacity-50"
                       >
                         {investigating === a.machine_id ? "Starting…" : "Investigate"}

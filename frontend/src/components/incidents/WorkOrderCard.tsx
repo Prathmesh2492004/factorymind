@@ -2,6 +2,8 @@
 
 import { useState } from "react";
 import type { IncidentStatus, WorkOrder } from "@/lib/api";
+import { can, useSession } from "@/lib/auth";
+import { RoleHint } from "../RoleHint";
 
 interface Props {
   workOrder: WorkOrder;
@@ -23,6 +25,9 @@ const WO_STATUS: Record<WorkOrder["status"], string> = {
 export function WorkOrderCard({ workOrder: wo, incidentStatus, busy, onDecide, onComplete }: Props) {
   const [note, setNote] = useState("");
   const [notes, setNotes] = useState("");
+  const user = useSession();
+  const mayDecide = can(user, "supervisor");
+  const mayComplete = can(user, "technician", "supervisor");
   const pending = wo.status === "pending_approval" && incidentStatus === "awaiting_approval";
   const inRepair = wo.status === "approved" && incidentStatus === "approved";
 
@@ -101,10 +106,24 @@ export function WorkOrderCard({ workOrder: wo, incidentStatus, busy, onDecide, o
         </p>
       )}
       {wo.decision_note && (
-        <p className="mt-3 text-sm text-[var(--muted)]">Supervisor note: “{wo.decision_note}”</p>
+        <p className="mt-3 text-sm text-[var(--muted)]">
+          Supervisor note{wo.decided_by ? ` (${wo.decided_by})` : ""}: “{wo.decision_note}”
+        </p>
+      )}
+      {(wo.decided_by || wo.completed_by) && !wo.decision_note && (
+        <p className="mt-3 text-xs text-[var(--muted)]">
+          {wo.decided_by && <>Decided by {wo.decided_by}. </>}
+          {wo.completed_by && <>Completed by {wo.completed_by}.</>}
+        </p>
       )}
 
-      {pending && (
+      {pending && !mayDecide && (
+        <div className="mt-5 border-t border-[var(--border)] pt-4">
+          <RoleHint roles={["supervisor"]} action="approve, revise or reject work orders" />
+        </div>
+      )}
+
+      {pending && mayDecide && (
         <div className="mt-5 border-t border-[var(--border)] pt-4">
           <label className="text-xs text-[var(--muted)]" htmlFor={`note-${wo.id}`}>
             Note (required to request changes)
@@ -143,7 +162,13 @@ export function WorkOrderCard({ workOrder: wo, incidentStatus, busy, onDecide, o
         </div>
       )}
 
-      {inRepair && (
+      {inRepair && !mayComplete && (
+        <div className="mt-5 border-t border-[var(--border)] pt-4">
+          <RoleHint roles={["technician", "supervisor"]} action="mark the work done" />
+        </div>
+      )}
+
+      {inRepair && mayComplete && (
         <div className="mt-5 border-t border-[var(--border)] pt-4">
           <label className="text-xs text-[var(--muted)]" htmlFor={`done-${wo.id}`}>
             Technician notes

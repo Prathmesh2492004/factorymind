@@ -33,6 +33,8 @@ class Ingestor:
         self.last_seen: dict[str, float] = {}         # machine_id -> monotonic time
         self.buffer: list[tuple] = []
         self.client: aiomqtt.Client | None = None
+        self.sim = None                 # simulator module in embedded mode
+        self.sim_machines: dict = {}
         self.mqtt_connected = False
         self.readings_ingested = 0
         self.on_reading = None   # callback(machine_id, ts, values), set by the anomaly monitor
@@ -64,13 +66,62 @@ class Ingestor:
             await asyncio.sleep(3)
 
     async def publish(self, topic: str, payload: dict) -> None:
+        if self.sim is not None:
+            self._control_embedded(topic, payload)
+            return
         if self.client is None:
             raise RuntimeError("MQTT broker not connected")
         await self.client.publish(topic, json.dumps(payload), qos=1)
 
+    # ---------- embedded simulator (no broker) ----------
+    async def run_embedded(self) -> None:
+        """Run the simulator in-process and feed its readings through the same handler as MQTT."""
+        import simulator as sim  # copied next to the app in the Docker image
+
+        self.sim = sim
+        self.sim_machines = {mid: sim.Machine(mid, kind) for mid, kind in sim.MACHINES.items()}
+        self.mqtt_connected = True   # reported as "connected" in /api/health: the data path is up
+        await self.handle_payload("factory/sim/online", {"machines": list(self.sim_machines)})
+        log.info("embedded simulator running %d machines", len(self.sim_machines))
+        t = 0.0
+        while True:
+            started = time.monotonic()
+            for machine in self.sim_machines.values():
+                r = machine.step(t)
+                try:
+                    await self.handle_payload(f"factory/{r['machine_id']}/telemetry", r)
+                except Exception:
+                    log.exception("failed to handle simulated reading")
+            t += sim.TICK_SECONDS
+            await asyncio.sleep(max(0.0, sim.TICK_SECONDS - (time.monotonic() - started)))
+
+    def _control_embedded(self, topic: str, payload: dict) -> None:
+        machine = self.sim_machines.get(payload.get("machine_id", ""))
+        if machine is None:
+            raise RuntimeError("unknown machine")
+        if topic == "factory/control/inject":
+            machine.fault = self.sim.Fault(payload["fault_type"], float(payload.get("ramp_seconds", 120)))
+        elif topic == "factory/control/clear":
+            machine.fault = None
+
+    async def prune_forever(self) -> None:
+        """Delete old readings when TimescaleDB's retention policy isn't there to do it."""
+        if await self.pool.fetchval("SELECT 1 FROM pg_extension WHERE extname = 'timescaledb'"):
+            return
+        while True:
+            try:
+                n = await self.pool.execute(
+                    "DELETE FROM sensor_readings WHERE time < now() - make_interval(hours => $1)",
+                    settings.readings_retention_hours)
+                log.info("pruned old readings: %s", n)
+            except Exception:
+                log.exception("pruning readings failed")
+            await asyncio.sleep(3600)
+
     async def handle(self, message: aiomqtt.Message) -> None:
-        payload = json.loads(message.payload)
-        topic = message.topic.value
+        await self.handle_payload(message.topic.value, json.loads(message.payload))
+
+    async def handle_payload(self, topic: str, payload: dict) -> None:
 
         if topic == "factory/sim/online":
             # Simulator restarted, so it no longer has any active faults.

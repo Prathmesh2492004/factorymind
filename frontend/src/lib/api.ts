@@ -1,3 +1,5 @@
+import { clearSession, getToken, type SessionUser } from "./auth";
+
 export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 export const WS_URL = API_URL.replace(/^http/, "ws") + "/ws/live";
 
@@ -134,6 +136,8 @@ export interface WorkOrder {
   estimated_hours: number | null;
   safety_notes: string | null;
   decision_note: string | null;
+  decided_by?: string | null;
+  completed_by?: string | null;
   created_at: string;
 }
 
@@ -206,18 +210,45 @@ export function toPoint(r: Pick<Reading, MetricKey> & { ts: string }): Point {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getToken();
   const res = await fetch(API_URL + path, {
     ...init,
-    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(init?.headers ?? {}),
+    },
   });
   if (!res.ok) {
+    if (res.status === 401 && token) clearSession(); // expired or signed by an old secret
     const body = await res.json().catch(() => ({}));
-    throw new Error(body.detail ?? `${res.status} ${res.statusText}`);
+    const detail = typeof body.detail === "string" ? body.detail : `${res.status} ${res.statusText}`;
+    throw new Error(detail);
   }
   return res.json();
 }
 
+export interface ChatToolCall {
+  name: string;
+  args: Record<string, unknown>;
+  result: string;
+  ms: number;
+}
+export interface ChatAnswer {
+  answer: string;
+  tools: ChatToolCall[];
+  tokens: number;
+  duration_ms: number;
+}
+
 export const api = {
+  login: (username: string, password: string) =>
+    request<{ token: string; user: SessionUser }>("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    }),
+  chat: (question: string, history: { question: string; answer: string }[]) =>
+    request<ChatAnswer>("/api/chat", { method: "POST", body: JSON.stringify({ question, history }) }),
   health: () =>
     request<{ status: string; mqtt_connected: boolean; monitor: { baselines: number; expected: number } }>(
       "/api/health",

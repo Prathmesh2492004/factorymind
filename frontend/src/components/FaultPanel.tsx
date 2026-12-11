@@ -2,6 +2,8 @@
 
 import { useState } from "react";
 import { api, type ActiveFault, type FaultType, type Machine } from "@/lib/api";
+import { can, useSession } from "@/lib/auth";
+import { RoleHint } from "./RoleHint";
 
 interface Props {
   machines: Machine[];
@@ -20,6 +22,9 @@ export function FaultPanel({ machines, faultTypes, activeFaults, defaultMachineI
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const user = useSession();
+  const mayInject = can(user, "operator", "supervisor");
+  const mayRepair = can(user, "operator", "supervisor", "technician");
   const target = machineId ?? defaultMachineId;
   const description = faultTypes.find((f) => f.id === faultType)?.description;
 
@@ -87,13 +92,14 @@ export function FaultPanel({ machines, faultTypes, activeFaults, defaultMachineI
 
       <div className="mt-4 flex items-center gap-3">
         <button
-          disabled={busy}
+          disabled={busy || !mayInject}
           onClick={() => run(() => api.injectFault(target, faultType, ramp))}
           className="rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-white hover:brightness-110 disabled:opacity-50"
         >
           Inject fault
         </button>
         {error && <span className="text-sm text-[var(--status-critical)]">{error}</span>}
+        {!mayInject && <RoleHint roles={["operator", "supervisor"]} action="inject faults" />}
       </div>
 
       <div className="mt-5 border-t border-[var(--border)] pt-4">
@@ -111,7 +117,8 @@ export function FaultPanel({ machines, faultTypes, activeFaults, defaultMachineI
                   </span>
                 </span>
                 <button
-                  disabled={busy}
+                  disabled={busy || !mayRepair}
+                  title={mayRepair ? undefined : "Sign in as an operator, supervisor or technician"}
                   onClick={() => run(() => api.clearFault(f.machine_id))}
                   className="rounded-md border border-[var(--border-strong)] px-2.5 py-1 text-xs text-[var(--text)] hover:bg-[var(--surface-2)] disabled:opacity-50"
                 >
