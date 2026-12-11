@@ -34,11 +34,17 @@ CREATE TABLE IF NOT EXISTS sensor_readings (
 
 CREATE INDEX IF NOT EXISTS idx_readings_machine_time ON sensor_readings (machine_id, time DESC);
 
--- Hypertable + 7-day retention when TimescaleDB is available.
+-- Hypertable (+ 7-day retention where the license allows it) when TimescaleDB is available.
 DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'timescaledb') THEN
         PERFORM create_hypertable('sensor_readings', 'time', if_not_exists => TRUE);
-        PERFORM add_retention_policy('sensor_readings', INTERVAL '7 days', if_not_exists => TRUE);
+        -- Retention policies need the community license; the Apache edition (e.g. on Neon) refuses
+        -- them, and then the backend deletes old readings itself (Ingestor.prune_forever).
+        BEGIN
+            PERFORM add_retention_policy('sensor_readings', INTERVAL '7 days', if_not_exists => TRUE);
+        EXCEPTION WHEN feature_not_supported THEN
+            RAISE NOTICE 'retention policy not available (%), the backend will prune readings', SQLERRM;
+        END;
     END IF;
 END $$;
 

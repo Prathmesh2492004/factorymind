@@ -105,8 +105,9 @@ class Ingestor:
             machine.fault = None
 
     async def prune_forever(self) -> None:
-        """Delete old readings when TimescaleDB's retention policy isn't there to do it."""
-        if await self.pool.fetchval("SELECT 1 FROM pg_extension WHERE extname = 'timescaledb'"):
+        """Delete old readings when no TimescaleDB retention policy does it (no TimescaleDB, or its
+        Apache edition, which has hypertables but no retention policies)."""
+        if await self._has_retention_policy():
             return
         while True:
             try:
@@ -117,6 +118,16 @@ class Ingestor:
             except Exception:
                 log.exception("pruning readings failed")
             await asyncio.sleep(3600)
+
+    async def _has_retention_policy(self) -> bool:
+        if not await self.pool.fetchval("SELECT 1 FROM pg_extension WHERE extname = 'timescaledb'"):
+            return False
+        try:
+            return bool(await self.pool.fetchval(
+                "SELECT 1 FROM timescaledb_information.jobs "
+                "WHERE proc_name = 'policy_retention' AND hypertable_name = 'sensor_readings'"))
+        except Exception:
+            return False
 
     async def handle(self, message: aiomqtt.Message) -> None:
         await self.handle_payload(message.topic.value, json.loads(message.payload))
