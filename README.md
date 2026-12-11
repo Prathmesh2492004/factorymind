@@ -5,9 +5,16 @@
 Predictive maintenance for IoT machines, with AI agents that detect, diagnose and plan repairs.
 A human approves every work order before it is created.
 
-> **Status: feature-complete.** Live telemetry, explainable anomaly detection (evaluated on real bearing data),
-> a hybrid-search knowledge base, LangGraph agents with human approval, a plant chat assistant, logins with roles,
-> an MCP server and CI. Deploy files for a free Render + Neon + Vercel setup are ready ([docs/DEPLOY.md](docs/DEPLOY.md)).
+**Live demo: [factorymind-eosin.vercel.app](https://factorymind-eosin.vercel.app)** · API:
+[factorymind-api.onrender.com](https://factorymind-api.onrender.com/api/health)
+
+The live plant floor, sensor history and knowledge-base search are open to everyone. Injecting faults, running
+the agents and the chat need a sign-in; the demo password is shared on request. It runs on free tiers
+(Render + Neon + Vercel), so the first request after a quiet spell can take about a minute while the server wakes up.
+
+> **Status: feature-complete and deployed.** Live telemetry, explainable anomaly detection (evaluated on real
+> bearing data), a hybrid-search knowledge base, LangGraph agents with human approval, a plant chat assistant,
+> logins with roles, an MCP server and CI. How it's deployed: [docs/DEPLOY.md](docs/DEPLOY.md).
 
 ## Architecture
 
@@ -229,5 +236,5 @@ It exists to score their diagnoses (evaluation set).
 - [x] **Week 2:** Explainable anomaly detection with time-to-limit prediction; hybrid RAG retrieval over manuals and incidents
 - [x] **Week 3:** LangGraph agents (Triage → Diagnose → Plan → human approval → Report) with tool calling, approval UI, live trace
 - [x] **Week 4:** Chat with plant data, logins and roles, trace timeline with filters
-- [x] **Week 5:** MCP server, evaluation on CWRU bearing data, CI, deploy-ready config (cloud mode without MQTT or TimescaleDB)
+- [x] **Week 5:** MCP server, evaluation on CWRU bearing data, CI, deployed on Render + Neon + Vercel (cloud mode without MQTT; works with TimescaleDB's Apache edition or plain Postgres)
 - [ ] **Next:** go live on Render + Neon + Vercel; run-to-failure evaluation (NASA IMS); ESP32 sensor as a real data source
