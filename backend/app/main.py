@@ -44,6 +44,7 @@ async def lifespan(app: FastAPI):
     await ingestor.load_machines()
     monitor = Monitor(pool, ingestor.machines)
     ingestor.on_reading = monitor.add
+    ingestor.on_restart = monitor.note_restart
     kb = KnowledgeBase(pool)
     app.state.pool = pool
     app.state.ingestor = ingestor

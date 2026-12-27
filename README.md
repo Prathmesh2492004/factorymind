@@ -99,6 +99,8 @@ Design choices:
 - **Baselines span a full load cycle.** Each baseline covers 15 to 2 minutes ago and needs at least 10 minutes of
   data. A shorter baseline sees only part of the normal load swing and raises false alarms (there is a regression
   test for this).
+- **Baselines never mix two runs.** After a restart, only readings from the new run are used. Mixing them could miss
+  part of the load cycle and raise false alarms on healthy machines.
 - **Faulty data never becomes "normal".** Baselines freeze during an anomaly, and every anomaly period (plus 2
   minutes before it, when the fault was already ramping up) is excluded from baseline data. The periods are read
   back from the database on start-up, so this also holds after a restart in the middle of a fault.

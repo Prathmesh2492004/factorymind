@@ -38,6 +38,7 @@ class Ingestor:
         self.mqtt_connected = False
         self.readings_ingested = 0
         self.on_reading = None   # callback(machine_id, ts, values), set by the anomaly monitor
+        self.on_restart = None   # callback(epoch seconds): the simulator started a new run
 
     async def load_machines(self) -> None:
         rows = await self.pool.fetch("SELECT * FROM machines ORDER BY id")
@@ -135,6 +136,8 @@ class Ingestor:
     async def handle_payload(self, topic: str, payload: dict) -> None:
 
         if topic == "factory/sim/online":
+            if self.on_restart is not None:
+                self.on_restart(time.time())
             # Simulator restarted, so it no longer has any active faults.
             await self.pool.execute("UPDATE fault_injections SET cleared_at = now() WHERE cleared_at IS NULL")
             await hub.broadcast({"type": "faults_changed"})

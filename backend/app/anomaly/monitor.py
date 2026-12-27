@@ -38,11 +38,15 @@ METRIC_KEYS = ("temperature", "vibration", "current", "rpm")
 EXCLUDE_BEFORE_S, EXCLUDE_AFTER_S = 120, 60
 
 
-def healthy_mask(t: np.ndarray, now: float, anomaly_windows: list[tuple[float, float | None]]) -> np.ndarray:
+def healthy_mask(t: np.ndarray, now: float, anomaly_windows: list[tuple[float, float | None]],
+                 since: float = 0.0) -> np.ndarray:
     """Which samples may be used for the baseline: inside the baseline window and away from
     every anomaly (end None = still open). Keeps faulty data out of "normal", including after
-    a restart, because the windows come from the anomalies table."""
-    mask = (t > now - BASELINE_FROM_S) & (t <= now - BASELINE_TO_S)
+    a restart, because the windows come from the anomalies table.
+
+    Samples before `since` (the last machine restart) are left out: a restarted machine is at another
+    point of its load cycle, so a mix of two runs can miss part of the normal range."""
+    mask = (t > now - BASELINE_FROM_S) & (t <= now - BASELINE_TO_S) & (t >= since)
     for start, end in anomaly_windows:
         mask &= ~((t >= start - EXCLUDE_BEFORE_S) & (t <= (end if end is not None else now) + EXCLUDE_AFTER_S))
     return mask
@@ -76,6 +80,7 @@ class Monitor:
         self.open: dict[tuple[str, str], OpenAnomaly] = {}
         # machine_id -> {anomaly_id: (start_epoch, end_epoch or None)}: periods excluded from baselines
         self.anomaly_windows: dict[str, dict[int, tuple[float, float | None]]] = {mid: {} for mid in machines}
+        self.run_started = 0.0   # epoch time of the last restart; older readings are not used for baselines
         self.on_event = None   # async callback(event, anomaly_dict), set by the agent service
 
     async def load_anomaly_windows(self) -> None:
@@ -105,6 +110,11 @@ class Monitor:
                 log.exception("anomaly callback failed")
 
     # ---------- data in ----------
+    def note_restart(self, ts: float) -> None:
+        """The machines started a new run at `ts`. Baselines already learned stay in use until the new
+        run is long enough to replace them."""
+        self.run_started = ts
+
     def add(self, machine_id: str, ts: datetime, values: dict) -> None:
         buf = self.buffers.get(machine_id)
         if buf is not None:
@@ -147,7 +157,7 @@ class Monitor:
             data = np.array(buf, dtype=float)
             t = data[:, 0]
             frozen = any(mid == machine_id for (mid, _) in self.open)
-            mask = healthy_mask(t, now, list(self.anomaly_windows[machine_id].values()))
+            mask = healthy_mask(t, now, list(self.anomaly_windows[machine_id].values()), self.run_started)
             for i, spec in enumerate(specs_for(machine), start=1):
                 v = data[:, i]
                 key = (machine_id, spec.key)
