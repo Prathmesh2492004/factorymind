@@ -16,6 +16,22 @@ the agents and the chat need a sign-in; the demo password is shared on request. 
 > bearing data), a hybrid-search knowledge base, LangGraph agents with human approval, a plant chat assistant,
 > logins with roles, an MCP server and CI. How it's deployed: [docs/DEPLOY.md](docs/DEPLOY.md).
 
+## Screenshots
+
+**A bearing fault developing on Coolant Pump 1.** The monitor explains each problem in plain words.
+
+![Plant floor with a critical anomaly on Coolant Pump 1](docs/images/floor.jpg)
+
+**The agents' diagnosis and work order, waiting for a supervisor.** The diagnosis lists its evidence and sources.
+
+![Incident page with the diagnosis, evidence and drafted work order](docs/images/incident.jpg)
+
+| Agent trace: every tool call, time and token count | Ask the plant: answers from live data |
+|---|---|
+| ![Agent trace](docs/images/trace.jpg) | ![Plant chat](docs/images/chat.jpg) |
+
+<sub>Taken from a local run on 27 December 2026 with a simulated bearing-wear fault.</sub>
+
 ## Architecture
 
 ```
